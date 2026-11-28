@@ -1,4 +1,3 @@
-
 """Paired, loopback-only WebExtension transport for an already-open normal browser.
 
 The Python bridge never controls a browser through WebDriver or CDP. A separate,
@@ -553,23 +552,89 @@ class LocalBridge:
             self.server = None
 
 
-def request_retry_window_cleanup(source_url, *, timeout=38, port=None):
-    """Ask the already-running extension to close blank-only windows on retry.
+def _windows_no_visible_browser_windows():
+    """Read-only OS observation; never close windows based on titles/classes.
 
-    No browser is launched. The existing extension's periodic bootstrap sees a
-    separate cleanup-only protocol, even during a deployment-only failure.
-    A missing browser or expired/unresponsive extension cannot block a restart.
+    If the last browser window closes, the extension may terminate before its
+    receipt arrives. Return True only if enumeration succeeds and no visible
+    Chromium/Firefox top-level window remains. Unknown is not a confirmation.
     """
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        user32.GetClassNameW.restype = ctypes.c_int
+        found = []
+        @callback_type
+        def inspect(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                name = ctypes.create_unicode_buffer(256)
+                if not user32.GetClassNameW(hwnd, name, len(name)):
+                    found.append(True)  # uncertainty: fail closed
+                elif name.value.startswith('Chrome_WidgetWin_') or name.value == 'MozillaWindowClass':
+                    found.append(True)
+            return True
+        return bool(user32.EnumWindows(inspect, 0)) and not found
+    except Exception:
+        return False
+
+
+def request_retry_window_cleanup(source_url, *, timeout=38, port=None,
+                                 confirm_last_window=False):
+    """Ask the running extension to close blank-only windows; never launch one.
+
+    Deployment may also verify that the last visible browser window disappeared
+    even if the extension was terminated before posting the final receipt.
+    """
+    def no_windows():
+        return confirm_last_window and _windows_no_visible_browser_windows()
+    def native_receipt():
+        return {'closed': None, 'remaining': 0, 'verified_by': 'no-visible-browser-windows'}
+    if no_windows():
+        return native_receipt()
     bridge = LocalBridge(source_url, port=port if port is not None else
                          int(os.environ.get('COMIC_ARCHIVER_BRIDGE_PORT') or BRIDGE_PORT))
     bridge.cleanup_only = True
     try:
         bridge.start()
-        if bridge.ready.wait(timeout):
-            return bridge.cleanup_receipt
-        return None
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = max(0, deadline - time.monotonic())
+            if bridge.ready.wait(min(0.5, remaining)):
+                return bridge.cleanup_receipt
+            if no_windows():
+                return native_receipt()
+            if time.monotonic() >= deadline:
+                return None
     finally:
         bridge.close()
+
+
+def cleanup_before_deployment(source_url):
+    """Run after source-context teardown and before any Cloudflare publication."""
+    if os.name != 'nt' or not source_url:
+        return
+    try:
+        receipt = request_retry_window_cleanup(source_url, confirm_last_window=True)
+        if receipt is not None and receipt.get('remaining', 0) > 0:
+            # A window may have changed while the extension was rechecking it.
+            receipt = request_retry_window_cleanup(source_url, confirm_last_window=True)
+        if receipt is not None and receipt.get('remaining') == 0:
+            print('BROWSER_PREDEPLOY_EMPTY_WINDOW_CLEANUP: ' + str(receipt), flush=True)
+        else:
+            print('BROWSER_PREDEPLOY_EMPTY_WINDOW_CLEANUP_UNCONFIRMED: ' + str(receipt), flush=True)
+    except Exception as exc:
+        # Do not discard a verified archive or close unrelated tabs when the
+        # extension is unavailable. Explicitly distinguish unverified cleanup.
+        print('BROWSER_PREDEPLOY_EMPTY_WINDOW_CLEANUP_UNCONFIRMED: ' + str(exc), flush=True)
 
 
 class BridgePage:
@@ -1052,5 +1117,3 @@ def ensure_generated_extensions(root, adapter, port):
             if not target_file.exists() or target_file.read_bytes() != raw:
                 target_file.write_bytes(raw)
     return target
-
-

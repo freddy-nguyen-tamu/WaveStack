@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Authorized comic archive -> isolated GitHub Git repositories -> Cloudflare Pages.
 
@@ -3099,6 +3098,12 @@ def _publish_reader_on_verified_volume(db, reader_stage, grouped, owner,
 
 
 def deploy_run(db, mode='shared-worker', update_scope='full'):
+    # The successful archive path previously released only the managed tab;
+    # broad blank-window cleanup happened exclusively on failed child retries.
+    # At this common entry point the source context is already closed, and no
+    # Cloudflare authentication or publication for this call has started.
+    from .browser_bridge import cleanup_before_deployment
+    cleanup_before_deployment(getattr(ADAPTER, 'DEFAULT_START_URL', ''))
     if mode == 'shared-worker':
         if update_scope in ('comic','site'):
             from .open_reader_focused import publish as publish_focused
@@ -4002,4 +4007,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

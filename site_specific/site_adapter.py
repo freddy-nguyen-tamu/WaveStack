@@ -1,4 +1,4 @@
-"""Two explicitly selected English reader chapters; independent scoped archive."""
+"""One explicitly selected English reader chapter; independent scoped archive."""
 from __future__ import annotations
 # === PERMANENT ADAPTER CONTRACT: KEEP THIS COMMENT IN EVERY FUTURE ADAPTER ===
 # When adapting a new website, change only site_specific/site_adapter.py.
@@ -76,13 +76,13 @@ import re
 from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 SOURCE_BROWSER_TRANSPORT='extension'
-SOURCE_NAME='hentairead-dekaketsu-powerhara-tenchou-ni-shiboraretai'
+SOURCE_NAME='hentairead-omodume-box-53'
 STATE_STORAGE_MODE='scoped'
-TITLE_ADAPTER_VERSION='hentairead-explicit-two-chapters-v1'
-_SERIES_TITLE='Dekaketsu PowerHara Tenchou ni Shiboraretai!'
-SERIES_SLUG_HINT='dekaketsu-powerhara-tenchou-ni-shiboraretai'
-_BASE='https://hentairead.com/hentai/'+SERIES_SLUG_HINT
-_CHAPTERS=(_BASE+'/english/',_BASE+'-2/english/')
+TITLE_ADAPTER_VERSION='hentairead-explicit-single-chapter-v1'
+_SERIES_TITLE='Mato Seihei no Slave Omodume Box 53'
+SERIES_SLUG_HINT='mato-seihei-no-slave-omodume-box-53'
+_BASE='https://hentairead.com/hentai/omodume-box-53'
+_CHAPTERS=(_BASE+'/english/',)
 DEFAULT_START_URL=_CHAPTERS[0]
 ALLOWED_HOSTS=('hentairead.com',)
 BRIDGE_IMAGE_HOSTS=() # Supplied DOM exposes same-origin blobs, not a verified image CDN.
@@ -97,7 +97,7 @@ PAGE_TOTAL_SELECTORS=('#readingImages > .reading-page > img',)
 IMAGE_ATTRIBUTES=('src',)
 IMAGE_PLACEHOLDER_URL_MARKERS=()
 SOURCE_CONFIRMED_MISSING_PANELS={}
-ARCHIVED_SOURCE_CHAPTER_COUNT=2
+ARCHIVED_SOURCE_CHAPTER_COUNT=1
 
 def _chapter_url(url):
     p=urlsplit(str(url));
@@ -139,7 +139,7 @@ def _native_slots(raw_html,page_url):
 
 def custom_chapters(raw_html,page_url,chapter_class):
     _native_slots(raw_html,page_url)
-    # Exact two entries supplied by the user, not guessed from navigation.
+    # Exact single entry supplied by the user, not guessed from navigation.
     return [chapter_class(str(i),f'Chapter {i}',u) for i,u in enumerate(_CHAPTERS,1)]
 
 def custom_browser_chapters(context,seed_url,seed_html,chapter_class,visit):

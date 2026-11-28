@@ -9,8 +9,7 @@
   "content_scripts": [
     {
       "matches": [
-        "https://hentairead.com/hentai/dekaketsu-powerhara-tenchou-ni-shiboraretai/english/*",
-        "https://hentairead.com/hentai/dekaketsu-powerhara-tenchou-ni-shiboraretai-2/english/*"
+        "https://hentairead.com/hentai/omodume-box-53/english/*"
       ],
       "js": [
         "content.js"
