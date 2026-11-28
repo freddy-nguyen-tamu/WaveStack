@@ -24,4 +24,15 @@ await exec('script_download_start',payload);assert.equal(starts,3);
 entries[0].byExtensionId=undefined;await assert.rejects(exec('script_download_status',payload),/ownership uncertain/);
 entries[0].byExtensionId='test';entries[0].finalUrl='https://images.example.test/wrong.jpg';await assert.rejects(exec('script_download_status',payload),/redirected/);
 entries[0].finalUrl=items[0].url;
+// A completed but deleted managed file must not poison all future resumes.
+entries[0].exists=false;
+await exec('script_download_start',{...payload,items:[items[0]]});assert.equal(starts,4);
+assert.equal((await exec('script_download_status',{...payload,items:[items[0]]})).receipts[0].id,4);
+// A terminal non-resumable network error also permits a fresh normal request.
+entries[3].state='interrupted';entries[3].error='NETWORK_FAILED';
+await exec('script_download_start',{...payload,items:[items[0]]});assert.equal(starts,5);
+assert.equal((await exec('script_download_status',{...payload,items:[items[0]]})).receipts[0].id,5);
+entries[4].state='interrupted';entries[4].error='SERVER_FORBIDDEN';
+await exec('script_download_start',{...payload,items:[items[0]]});assert.equal(starts,5);
 await assert.rejects(exec('script_plan',{url,digest:'wrong'}),/stale/);console.log('PASS native batch start, no duplicate on retry, receipt order, temporary filename, renamed receipt, owner and URL checks, stale script rejected');})().catch(e=>{console.error(e);process.exitCode=1});
+

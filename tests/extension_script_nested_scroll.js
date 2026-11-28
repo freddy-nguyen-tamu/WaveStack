@@ -1,0 +1,13 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+const src=fs.readFileSync(path.join(__dirname,'../reusable/browser_bridge_extension/background.js'),'utf8');
+const url='https://reader.example/chapter/1',tab={id:7,url,status:'complete'};
+const img={complete:true,naturalWidth:100,naturalHeight:100,closest:()=>null};
+let docScroll=0, nestedScroll=0;
+const doc={scrollHeight:600,scrollTop:0}, body={parentElement:doc};
+const outer={scrollHeight:2200,clientHeight:400,scrollTop:0,parentElement:body,scrollTo({top}){this.scrollTop=top;nestedScroll++;}};
+const root={parentElement:outer,querySelectorAll:()=>[img]};
+const chrome={runtime:{id:'test',lastError:null,getManifest:()=>({host_permissions:[],content_scripts:[{matches:['https://reader.example/*']}]}),onStartup:{addListener(){}},onInstalled:{addListener(){}},onMessage:{addListener(){}}},tabs:{get(id,cb){cb(tab);}},storage:{local:{get(k,cb){cb({});},set(d,cb){cb();}}},alarms:{create(){},onAlarm:{addListener(){}}},scripting:{executeScript:async ({func,args})=>[{result:await func(...args)}]}};
+const sandbox={chrome,URL,Map,Set,Promise,Date,JSON,Number,Math,Error,String,console,setTimeout,clearTimeout,Uint8Array,Blob,location:{href:url},document:{body,scrollingElement:doc,querySelectorAll:()=>[root]},getComputedStyle:e=>({overflowY:e===outer?'auto':'visible'}),innerHeight:600,window:{scrollTo(){docScroll++;}}};
+vm.createContext(sandbox);vm.runInContext(src.replace('setTimeout(()=>autoConnect(),200);','// unit test')+'\nstate={tabId:7};globalThis.exec=execute;',sandbox);
+(async()=>{const p={url,reader_selectors:['.reader']};await sandbox.exec({action:'script_scroll',payload:{...p,reset:true}});let r;for(let i=0;i<10;i++){r=await sandbox.exec({action:'script_scroll',payload:p});if(r.atBottom)break;}assert.equal(outer.scrollTop,1800);assert.ok(r.atBottom);assert.equal(docScroll,0);assert.ok(nestedScroll>1);assert.equal(r.count,1);console.log('PASS native script scroll uses actual nested reader and real bottom');})().catch(e=>{console.error(e);process.exitCode=1;});

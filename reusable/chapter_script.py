@@ -1,5 +1,3 @@
-
-
 """Opt-in chapter-level browser downloads. Existing capture strategy is untouched."""
 from __future__ import annotations
 
@@ -122,14 +120,21 @@ def _validate_plan(plan, chapter_url, bridge, limit, *, transport="native"):
     return items
 
 
-def _token(directory, chapter_url, items):
+def _token(directory, chapter_url, items, *, refresh_urls=False):
     path=directory/'.script-download.json'
     digest=hashlib.sha256(json.dumps([(x['key'],x['url'],x['filename']) for x in items],ensure_ascii=False).encode()).hexdigest()
     if path.exists():
         old=json.loads(path.read_text(encoding='utf-8'))
-        if old.get('url')!=chapter_url or old.get('digest')!=digest or not re.fullmatch(r'[a-f0-9]{32}',str(old.get('token',''))):
+        if old.get('url')!=chapter_url or not re.fullmatch(r'[a-f0-9]{32}',str(old.get('token',''))):
+            raise RuntimeError('SCRIPT_DOWNLOAD: saved source catalog identity invalid; retain checkpoint and investigate')
+        if old.get('digest')==digest:
+            return old['token']
+        if not refresh_urls:
             raise RuntimeError('SCRIPT_DOWNLOAD: saved source catalog changed; retain checkpoint and investigate')
-        return old['token']
+        # A newly verified URL catalog may contain rotated signed URLs or CDN
+        # hosts. Use a fresh native staging generation. Per-image checkpoint
+        # reuse still requires identical ordinal, URL, bytes and dimensions.
+        # Old staging files/ledger are not deleted or relabeled.
     token=uuid.uuid4().hex
     _atomic_write(path,{'url':chapter_url,'digest':digest,'token':token})
     return token
@@ -173,6 +178,10 @@ def _save_bytes(raw,item,directory,checkpoint,limit,*,via=None):
         raise RuntimeError('SCRIPT_DOWNLOAD: image is empty or exceeds file limit')
     with Image.open(io.BytesIO(raw)) as im:
         fmt=im.format; width,height=im.size; im.verify()
+    # verify() checks container integrity but does not decode all formats
+    # (notably JPEG). Never commit a truncated image that merely has a header.
+    with Image.open(io.BytesIO(raw)) as im:
+        im.load()
     ext={'JPEG':'jpg','PNG':'png','WEBP':'webp','GIF':'gif','AVIF':'avif','BMP':'bmp'}.get(fmt)
     if not ext or min(width,height)<=0:
         raise RuntimeError('SCRIPT_DOWNLOAD: invalid downloaded image')
@@ -225,7 +234,7 @@ def _ordered_dom_zip(directory, files, manifest):
     return target
 
 
-def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title):
+def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=None):
     url=chapter.url
     # Discover the whole declared native slot list BEFORE scrolling. Blob URLs
     # change across navigation; only stable page identity belongs in checkpoints.
@@ -271,6 +280,10 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
                 event('IMAGE_VALIDATED',chapter=chapter.chapter_id,image=x['order'],total=len(items),bytes=saved[x['key']][1]['bytes'],during_scroll=False,via=via)
                 break
             if state=='denied':
+                if guard is not None and r.get('status')==429:
+                    # A new chapter visit can trigger the same CDN indirectly.
+                    # Apply the durable cooldown to the reader navigation host.
+                    guard.response(url,429,{})
                 raise SourceAccessPaused('ORDERED_DOM: access denied at page '+x['key']+': '+str(r.get('reason','')))
             if state!='pending':
                 raise RuntimeError('ORDERED_DOM: page '+x['key']+' unavailable: '+str(r.get('reason','unknown'))+'; checkpoints retained')
@@ -295,7 +308,7 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
     chapter_url=chapter.url
     transport=getattr(adapter,'CHAPTER_DOWNLOAD_TRANSPORT','native')
     if transport=='ordered-dom':
-        return _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title)
+        return _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=guard)
     if transport not in ('native','loaded-resource'):
         raise RuntimeError('SCRIPT_DOWNLOAD: unknown adapter transport')
     if transport=='loaded-resource':
@@ -319,12 +332,14 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
     expected=getattr(adapter,'script_download_expected',None)
     if callable(expected) and expected(page.content(),chapter_url)!=[(x['key'],x['url']) for x in items]:
         raise RuntimeError('SCRIPT_DOWNLOAD: injected script differs from native reader HTML')
-    token=_token(directory,chapter_url,items)
+    token=_token(directory,chapter_url,items,refresh_urls=True)
     checkpoint=ChapterImageCheckpoint(directory,chapter.chapter_id,chapter_url)
     checkpoint.record_catalog([x['key'] for x in items],{x['key']:{'url':x['url']} for x in items})
     saved={}; pending=[]
     for item in items:
         reused=checkpoint.reuse(item['key'],item['order'],item['url'])
+        if reused and item.get('width') and item.get('height') and (reused[1]['width'],reused[1]['height'])!=(item['width'],item['height']):
+            reused=None
         if reused:
             saved[item['key']]=reused
             event('IMAGE_REUSED_FROM_CHECKPOINT',chapter=chapter.chapter_id,image=item['order'],total=len(items),bytes=reused[1]['bytes'])
@@ -339,7 +354,7 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
             payload={'url':chapter_url,'token':token,'items':[item],
                      'reader_selectors':list(adapter.READER_SELECTORS),
                      'image_attributes':list(getattr(adapter,'IMAGE_ATTRIBUTES',()))}
-            positioned=False; deadline=time.monotonic()+45
+            next_position=0.0; deadline=time.monotonic()+45
             while True:
                 receipt=bridge.rpc('script_resource_read',payload,timeout=65)
                 if receipt.get('key')!=item['key'] or receipt.get('url')!=item['url']:
@@ -356,15 +371,18 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
                     event('IMAGE_VALIDATED',chapter=chapter.chapter_id,image=item['order'],total=len(items),bytes=saved[item['key']][1]['bytes'],during_scroll=False,via='managed-reader-original-response')
                     break
                 if state=='denied':
+                    if guard is not None and receipt.get('status')==429:
+                        guard.response(chapter_url,429,{})
                     raise SourceAccessPaused(f"Reader image request failed: HTTP {receipt.get('status')} at ordinal {item['order']}; no alternate request attempted")
                 if state not in ('pending','unavailable'):
                     raise RuntimeError('SCRIPT_RESOURCE: unknown resource receipt state')
                 if time.monotonic()>deadline:
                     raise RuntimeError(f"SCRIPT_RESOURCE: original reader bytes unavailable for image {item['order']}; checkpoints retained")
-                if not positioned and state=='pending':
+                if state=='pending' and time.monotonic()>=next_position:
                     r=bridge.rpc('script_resource_position',payload,timeout=35)
-                    if r.get('positioned') is not True: raise RuntimeError('SCRIPT_RESOURCE: positioning not acknowledged')
-                    positioned=True
+                    if r.get('positioned') is not True and r.get('pending') is not True:
+                        raise RuntimeError('SCRIPT_RESOURCE: positioning not acknowledged')
+                    next_position=time.monotonic()+5
                 time.sleep(.75)
         pending=[]
     # A small source download window; separate from GitHub's adaptive batching.
@@ -376,7 +394,10 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
             for host in dict.fromkeys(urlsplit(x['url']).hostname for x in group):
                 guard.before(next(x['url'] for x in group if urlsplit(x['url']).hostname==host),operation='native-chapter-download')
         payload['interval_ms']=round(1000*max(1.0,getattr(guard,'min_interval_seconds',1.5)))
-        bridge.rpc('script_download_start',payload,timeout=120)
+        # Browser operations are sequential and paced per item; the RPC must
+        # allow the requested interval plus bounded browser I/O for every item.
+        start_timeout=max(120, int(len(group)*(payload['interval_ms']/1000+40)+15))
+        bridge.rpc('script_download_start',payload,timeout=start_timeout)
         deadline=time.monotonic()+300
         left={x['key']:x for x in group}
         while left:
@@ -419,6 +440,7 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
         raise RuntimeError('SCRIPT_DOWNLOAD: invalid final manifest order')
     event('SCRIPT_DOWNLOAD_COMPLETE',chapter=chapter.chapter_id,images=len(files))
     return files,{'chapter_id':chapter.chapter_id,'label':source_title,'chapter_title':source_title,'original_url':chapter_url,'images':manifest,'total_images':len(files),'created_at':utc()}
+
 
 
 

@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """One-command entry: python run.py (from the extracted project directory).
 
@@ -236,6 +235,7 @@ _PREFLIGHT_PYTHON = (
     ('test_image_checkpoint_resume.py', 8),
     ('test_native_chapter_download.py', 3),
     ('test_ordered_dom_transport.py', 6),
+    ('test_script_stability_audit.py', 3),
     ('test_site_separation.py', 3),
     ('test_github_fast_verification.py', 5),
     ('test_challenge_passive_resume.py', 6),
@@ -262,6 +262,8 @@ _PREFLIGHT_JAVASCRIPT = (
     'extension_persistent_autoconnect.js',
     'extension_native_chapter_download.js',
     'extension_ordered_dom_transport.js',
+    'extension_script_nested_scroll.js',
+    'extension_loaded_resource_and_owned_tabs.js',
     'extension_screenshot_permission_fallback.js',
     'extension_fast_path_and_watchdog.js',
     'extension_tile_stall_recovery.js',
@@ -712,5 +714,6 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+
 
 

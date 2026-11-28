@@ -76,6 +76,8 @@ class ChapterImageCheckpoint:
             raise ValueError('Image bytes changed before checkpoint was committed')
         with Image.open(io.BytesIO(raw)) as image:
             image.verify()
+        with Image.open(io.BytesIO(raw)) as image:
+            image.load()
         item = {'key': key, 'order': int(order), 'url': source_url,
                 'filename': path.name, 'meta': dict(meta)}
         self.data['images'][key] = item
@@ -112,6 +114,8 @@ class ChapterImageCheckpoint:
                         (img.format or '').lower() != str(meta.get('format', '')).lower().replace('jpg','jpeg')):
                     return None
                 img.verify()
+            with Image.open(io.BytesIO(raw)) as img:
+                img.load()
         except (OSError, ValueError, TypeError):
             return None
         result = (path, {'order': order, 'filename': filename, **meta})
@@ -152,3 +156,4 @@ class ChapterImageCheckpoint:
         if not isinstance(catalog,list) or not catalog or len(catalog) != expected or len(slot_order) != expected:
             return False
         return catalog == [{'key':str(key), 'url':str(seen.get(key, {}).get('url',''))} for key in slot_order]
+

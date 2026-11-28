@@ -1,5 +1,3 @@
-
-
 /* One selected real browser tab + authenticated loopback Python. No automation stealth. */
 let state = null;
 let polling = false;
@@ -177,7 +175,7 @@ let inspectedReady = false;
 let dialogNavigationInFlight = false;
 let handledNavigationDialogs = 0;
 const imageRequests = new Map(); // URL -> requestId, only this tab
-const imageByRequest = new Map(); // requestId -> URL, cleared per chapter
+const imageByRequest = new Map(); // requestId -> source provenance, cleared per chapter
 const imageNetworkStatus = new Map(); // Sanitized CDP Network status (DevTools equivalent), this tab only
 const imageWebRequestStatus = new Map(); // Permitted selected-tab HTTP status; independent of debugger
 const networkRequestUrl = new Map(); // requestId -> permitted image URL, bounded per chapter
@@ -201,6 +199,7 @@ const safeReaderHttps = raw => {
 // Unknown CDN events retain bounded metadata, never eagerly acquire bytes.
 // The exact reader slot must authorize any later read in this managed tab.
 let scopedResourceDocument=null;
+let imageMemoryEpoch=0;
 const scopedImageResponses=new Map();
 const scopedImageRequestKeys=new Map();
 const imagePermission = raw => {
@@ -216,6 +215,7 @@ const imagePermission = raw => {
   });
 };
 function clearImageMemory() {
+  imageMemoryEpoch++;
   scopedResourceDocument=null;
   scopedImageResponses.clear();
   scopedImageRequestKeys.clear();
@@ -230,7 +230,7 @@ function clearImageMemory() {
   snapshotAttempted = false;
   visualImages.clear();
 }
-function storeOriginalImage(url, base64) {
+function storeOriginalImage(url, base64, provenance=null) {
   if (!imagePermission(url) || typeof base64 !== 'string' || !base64 ||
       base64.length > MAX_IMAGE_BYTES * 4 / 3 + 8) return false;
   const size = Math.floor(base64.length * 3 / 4);
@@ -238,7 +238,7 @@ function storeOriginalImage(url, base64) {
   const old = capturedImages.get(url);
   if (old) capturedBytes -= old.size;
   capturedImages.delete(url);
-  capturedImages.set(url, {base64, size});
+  capturedImages.set(url, {base64, size, provenance});
   capturedBytes += size;
   while (capturedImages.size > MAX_CAPTURE_IMAGES || capturedBytes > MAX_CAPTURE_BYTES) {
     const oldest = capturedImages.keys().next().value;
@@ -346,19 +346,20 @@ if (chrome.debugger?.onEvent?.addListener) {
       if (networkRequestUrl.size>400) networkRequestUrl.delete(networkRequestUrl.keys().next().value);
       if (status>=200 && status<300) {
         imageRequests.set(url, params.requestId);
-        imageByRequest.set(params.requestId, url);
+        imageByRequest.set(params.requestId, {url,frameId:params.frameId||'',loaderId:params.loaderId||'',epoch:imageMemoryEpoch});
         if (imageRequests.size > 400) imageRequests.delete(imageRequests.keys().next().value);
       }
     } else if (method === 'Network.loadingFinished') {
       // Critical: capture original bytes IMMEDIATELY after the normal page
       // loads an image, rather than waiting until the entire lazy scroll ends.
       // Chromium may evict response bodies long before Python requests them.
-      const url = imageByRequest.get(params.requestId);
-      if (!url) return;
+      const proof = imageByRequest.get(params.requestId);
+      if (!proof) return;
       imageByRequest.delete(params.requestId);
       cdp('Network.getResponseBody', {requestId:params.requestId}).then(body => {
+        if(proof.epoch!==imageMemoryEpoch || state?.tabId!==source.tabId || inspectedTabId!==source.tabId) return;
         if (body.base64Encoded && typeof body.body === 'string')
-          storeOriginalImage(url, body.body);
+          storeOriginalImage(proof.url, body.body,{...proof,requestId:params.requestId});
         else captureFailures++;
       }).catch(() => {captureFailures++;});
     } else if (method === 'Network.loadingFailed') {
@@ -427,28 +428,31 @@ async function scopedReaderOriginal(key,tabId,expected) {
   if(!safeReaderHttps(key)||state?.tabId!==tabId||!inspectedReady||inspectedTabId!==tabId||
      scopedResourceDocument?.tabId!==tabId||scopedResourceDocument?.expected!==expected) return {};
   const bounded=b=>typeof b==='string'&&b.length>0&&b.length<=MAX_IMAGE_BYTES*4/3+8&&/^[A-Za-z0-9+/]+={0,2}$/.test(b);
-  const known=imagePermission(key);
+  const known=imagePermission(key), epoch=imageMemoryEpoch;
   try {
     const tree=await checkedIO(cdp('Page.getResourceTree'),'scoped reader loaded tree',8000);
     const frame=tree?.frameTree?.frame;
-    if(!frame?.id)return {};
+    if(!frame?.id||epoch!==imageMemoryEpoch)return {};
     const observed=scopedImageResponses.get(JSON.stringify([key,frame.id,frame.loaderId||'']));
     if(observed?.status>=400)return {status:observed.status};
     if(observed?.failed)return {failed:true};
+    const cached=capturedImages.get(key), proof=cached?.provenance;
+    if(known && proof?.epoch===epoch && proof.frameId===frame.id && proof.loaderId && proof.loaderId===frame.loaderId && (!observed || (observed.finished&&observed.id===proof.requestId)))
+      return {body:cached.base64};
     const entry=(tree.frameTree.resources||[]).find(r=>r.type==='Image'&&normalizeResourceUrl(r.url)===key);
     if(entry) {
       try {
         const raw=await checkedIO(cdp('Page.getResourceContent',{frameId:frame.id,url:entry.url}),'scoped reader delivered image',8000);
-        if(raw?.base64Encoded&&bounded(raw.content)) {
-          if(known)storeOriginalImage(key,raw.content);
+        if(raw?.base64Encoded&&bounded(raw.content)&&epoch===imageMemoryEpoch) {
+          if(known)storeOriginalImage(key,raw.content,{frameId:frame.id,loaderId:frame.loaderId,epoch,requestId:observed?.id});
           return {body:raw.content};
         }
       } catch(e) {console.debug('Scoped reader resource expired:',String(e));}
     }
     if(observed?.finished&&observed.status>=200&&observed.status<300) {
       const raw=await checkedIO(cdp('Network.getResponseBody',{requestId:observed.id}),'scoped reader observed image',8000);
-      if(raw?.base64Encoded&&bounded(raw.body)) {
-        if(known)storeOriginalImage(key,raw.body);
+      if(raw?.base64Encoded&&bounded(raw.body)&&epoch===imageMemoryEpoch) {
+        if(known)storeOriginalImage(key,raw.body,{frameId:frame.id,loaderId:frame.loaderId,epoch,requestId:observed?.id});
         return {body:raw.body};
       }
     }
@@ -919,6 +923,8 @@ async function orderedDomCommand(action,payload,tab) {
     if(chrome.debugger?.attach && !inspectedReady) {
       try {await checkedIO(attachSelectedTab(),'ordered DOM network observer',10000);} catch(e) {console.warn('Ordered DOM original-response observer unavailable:',String(e));}
     }
+    orderedDomPlan=null;
+    await checkedIO(chrome.scripting.executeScript({target,func:()=>{delete globalThis.__comicArchiverNativePlan;}}),'clear old ordered DOM plan',10000);
     await checkedIO(chrome.scripting.executeScript({target,files:['chapter_download_adapter.js']}),'ordered DOM adapter',10000);
     const nonce=crypto.randomUUID();
     const r=await checkedIO(chrome.scripting.executeScript({target,func:nonce=>{
@@ -1093,14 +1099,11 @@ async function orderedDomCommand(action,payload,tab) {
   if(dom.src.startsWith('https:')) {
     const key=normalizeResourceUrl(dom.src);
     const status=imageNetworkStatus.get(key)||imageWebRequestStatus.get(key);
-    if(status?.status>=400) return receipt('denied',{reason:'HTTP '+status.status});
-    let body=capturedImages.get(key)?.base64;
-    if(!body) {
-      const original=await scopedReaderOriginal(key,tabId,expected);
-      if(original.status>=400)return receipt('denied',{reason:'HTTP '+original.status});
-      if(original.failed)return receipt('pending',{reason:'Reader image network request failed'});
-      body=original.body;
-    }
+    if(status?.status>=400) return receipt('denied',{reason:'HTTP '+status.status,status:status.status});
+    const original=await scopedReaderOriginal(key,tabId,expected);
+    if(original.status>=400)return receipt('denied',{reason:'HTTP '+original.status,status:original.status});
+    if(original.failed)return receipt('pending',{reason:'Reader image network request failed'});
+    const body=original.body;
     if(body) {
       const now=await callInspect('inspect');
       if(now.state!=='loaded'||now.src!==dom.src||now.width!==dom.width||now.height!==dom.height)return receipt('pending');
@@ -1156,20 +1159,37 @@ async function nativeChapterCommand(action,payload,tab) {
   if(action==='script_scroll') {
     const result=await checkedIO(chrome.scripting.executeScript({target,func:(reset,selectors,wanted)=>{
       if(location.href!==wanted) throw Error('SCRIPT_DOWNLOAD: wrong scroll document');
-      const root=selectors.map(s=>document.querySelector(s)).find(Boolean);
-      if(!root) throw Error('SCRIPT_DOWNLOAD: reader absent');
-      const imgs=[...root.querySelectorAll('img')].filter(im=>!im.closest('noscript,script'));
-      const el=document.scrollingElement||document.documentElement;
-      const height=el.scrollHeight, y=el.scrollTop, bottom=Math.max(0,height-innerHeight);
-      const atBottom=y>=bottom-2;
-      // Synchronous absolute movement. No page timers or paint awaits.
-      window.scrollTo({top:reset?0:Math.min(bottom,y+Math.max(1,Math.floor(innerHeight*.8))),behavior:'instant'});
-      return {url:location.href,height,count:imgs.length,loaded:imgs.filter(x=>x.complete&&x.naturalWidth>0&&x.naturalHeight>0).length,atBottom:!reset&&atBottom};
+      const roots=[...new Set(selectors.flatMap(s=>[...document.querySelectorAll(s)]))];
+      if(!roots.length) throw Error('SCRIPT_DOWNLOAD: reader absent');
+      const imgs=[...new Set(roots.flatMap(root=>[...root.querySelectorAll('img')]))].filter(im=>!im.closest('noscript,script'));
+      const doc=document.scrollingElement||document.documentElement;
+      // Scroll the actual reader containers, not always the window. Nested
+      // readers can have a document height of one viewport while pages remain
+      // unloaded. Recompute geometry on every step as lazy content expands.
+      const scrollers=new Set();
+      for(const root of roots) {
+        for(let el=root;el&&el!==doc&&el!==document.body;el=el.parentElement) {
+          const style=getComputedStyle(el);
+          if(/^(auto|scroll|overlay)$/.test(style.overflowY)&&el.clientHeight>0&&el.scrollHeight>el.clientHeight+2) scrollers.add(el);
+        }
+      }
+      if(!scrollers.size) scrollers.add(doc);
+      const boxes=[...scrollers].map(el=>{const viewport=el===doc?innerHeight:el.clientHeight;
+        const height=el.scrollHeight,y=el.scrollTop,bottom=Math.max(0,height-viewport);
+        return {el,height,y,bottom,viewport};});
+      const atBottom=boxes.every(b=>b.y>=b.bottom-2);
+      for(const b of boxes) {
+        const top=reset?0:Math.min(b.bottom,b.y+Math.max(1,Math.floor(b.viewport*.8)));
+        if(b.el===doc)window.scrollTo({top,behavior:'instant'});else b.el.scrollTo({top,behavior:'instant'});
+      }
+      return {url:location.href,height:boxes.map(b=>b.height+':'+b.viewport).join(','),count:imgs.length,loaded:imgs.filter(x=>x.complete&&x.naturalWidth>0&&x.naturalHeight>0).length,atBottom:!reset&&atBottom};
     },args:[!!payload.reset,payload.reader_selectors||[],tab.url]}),'native chapter scroll',10000);
     await verify(); return result?.[0]?.result;
   }
   if(action==='script_plan') {
     // The local file is generated exclusively from the trusted installed Python adapter.
+    nativeChapterPlan=null;
+    await checkedIO(chrome.scripting.executeScript({target,func:()=>{delete globalThis.__comicArchiverNativePlan;}}),'clear old native plan',10000);
     await checkedIO(chrome.scripting.executeScript({target,files:['chapter_download_adapter.js']}),'native chapter script',10000);
     const result=await checkedIO(chrome.scripting.executeScript({target,func:()=>globalThis.__comicArchiverNativePlan}),'native chapter script result',10000);
     const envelope=result?.[0]?.result;
@@ -1199,25 +1219,26 @@ async function nativeChapterCommand(action,payload,tab) {
     if(payload.items.length!==1) throw Error('SCRIPT_RESOURCE: one ordered resource per response');
     if(!inspectedReady || inspectedTabId!==tabId) throw Error('SCRIPT_RESOURCE: selected-tab response observer detached');
     const item=payload.items[0];
-    const found=await checkedIO(chrome.scripting.executeScript({target,func:(url,wanted,position,attrs,selectors)=>{
+    const inspectResource=async position=>checkedIO(chrome.scripting.executeScript({target,func:(url,wanted,position,attrs,selectors)=>{
       if(location.href!==wanted) throw Error('SCRIPT_RESOURCE: wrong document');
       const exact=raw=>{try{const u=new URL(raw,location.href);u.hash='';return u.href===url;}catch{return false;}};
-      const roots=selectors.map(s=>document.querySelector(s)).filter(Boolean);
+      const roots=[...new Set(selectors.flatMap(s=>[...document.querySelectorAll(s)]))];
       const matches=[...new Set(roots.flatMap(root=>[...root.querySelectorAll('img')]))].filter(im=>!im.closest('noscript,script') &&
         [im.currentSrc,im.getAttribute('src'),...attrs.map(a=>im.getAttribute(a))].some(x=>x&&exact(x)));
       if(!matches.length) return {found:false,loaded:false};
       const im=matches.find(x=>x.complete&&x.naturalWidth>0&&x.naturalHeight>0&&exact(x.currentSrc||x.src))||matches[0];
       if(position) im.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
       return {found:true,loaded:im.complete&&im.naturalWidth>0&&im.naturalHeight>0&&exact(im.currentSrc||im.src),width:im.naturalWidth,height:im.naturalHeight};
-    },args:[normalizeResourceUrl(item.url),tab.url,action==='script_resource_position',payload.image_attributes||[],payload.reader_selectors||[]]}),'read exact reader resource state',10000);
+    },args:[normalizeResourceUrl(item.url),tab.url,position,payload.image_attributes||[],payload.reader_selectors||[]]}),'read exact reader resource state',10000);
+    const found=await inspectResource(action==='script_resource_position');
     const dom=found?.[0]?.result;
     await verify();
-    if(!dom?.found) throw Error('SCRIPT_RESOURCE: exact image URL absent from current reader');
+    if(!dom?.found) return action==='script_resource_position'?{positioned:false,pending:true}:{key:item.key,url:item.url,state:'pending',reason:'Exact image temporarily absent from reader'};
     if(action==='script_resource_position') return {positioned:true,loaded:dom.loaded};
     const key=normalizeResourceUrl(item.url);
     const http=imageNetworkStatus.get(key)||imageWebRequestStatus.get(key);
     if(http?.status>=400) return {key:item.key,url:item.url,state:'denied',status:http.status};
-    let body=dom.loaded?capturedImages.get(key)?.base64:null;
+    let body=null;
     // Only read already-delivered bytes. Never re-request a failed CDN URL,
     // change referrer/cookies, bypass CORS, or alter source access decisions.
     if(!body && dom.loaded) {
@@ -1225,13 +1246,15 @@ async function nativeChapterCommand(action,payload,tab) {
       if(original.status>=400)return {key:item.key,url:item.url,state:'denied',status:original.status};
       if(original.failed)return {key:item.key,url:item.url,state:'pending'};
       body=original.body;
-      if(!body && imagePermission(key)) {
-        await checkedIO(recoverExistingPageSnapshot(),'read loaded page snapshot',15000);
-        body=capturedImages.get(key)?.base64;
-      }
+      // Legacy snapshots are not frame/loader-bound. Do not use them as
+      // proof for scoped script acquisition.
     }
     await verify();
     if(!body) return {key:item.key,url:item.url,state:dom.loaded?'unavailable':'pending'};
+    const current=(await inspectResource(false))?.[0]?.result;
+    await verify();
+    if(!current?.loaded || current.width!==dom.width || current.height!==dom.height)
+      return {key:item.key,url:item.url,state:'pending',reason:'Reader image changed during resource read'};
     return {key:item.key,url:item.url,state:'complete',base64:body,via:'managed-reader-original-response',width:dom.loaded?dom.width:0,height:dom.loaded?dom.height:0};
   }
   const receipt=async item=>{
@@ -1244,7 +1267,7 @@ async function nativeChapterCommand(action,payload,tab) {
     const suffix='/'+relative;
     const norm=d=>String(d.filename||'').replace(/\\/g,'/');
     const scoped=d=>norm(d).includes('/ComicArchiver-script/'+payload.token+'/') && norm(d).split('/').slice(-3,-1).join('/')==='ComicArchiver-script/'+payload.token;
-    const owned=entries.filter(d=>d.url===item.url && (d.byExtensionId===chrome.runtime.id || (ledger?.id===d.id && !d.byExtensionId)));
+    const owned=entries.filter(d=>d.url===item.url && !ledger?.superseded?.includes(d.id) && (d.byExtensionId===chrome.runtime.id || (ledger?.id===d.id && !d.byExtensionId)));
     // Chrome can report temporary paths while a transfer is active and can
     // choose another final extension/name. The persisted ID, not a filename,
     // binds the receipt to the exact adapter URL and ordinal. Never recover a
@@ -1257,9 +1280,11 @@ async function nativeChapterCommand(action,payload,tab) {
     const idBound=Number.isInteger(d.id) && (ledger?.id===d.id || norm(d).endsWith(suffix));
     const extensionOwned=d.byExtensionId===chrome.runtime.id;
     const managed=scoped(d);
-    if(d.state==='complete' && (!d.exists || !d.filename || !idBound || (!managed && !extensionOwned)))
+    if(d.state==='complete' && (typeof d.exists!=='boolean' || !d.filename || !idBound || (!managed && !extensionOwned)))
       throw Error('SCRIPT_DOWNLOAD: completed native file missing or receipt ownership uncertain');
-    return {key:item.key,url:item.url,filename:item.filename,state:d.state,path:d.filename||'',error:d.error||'',id:d.id,idBound,extensionOwned,managed,fileSize:d.fileSize??-1,canResume:!!d.canResume,ledger,relative,ledgerKey};
+    const missingFile=d.state==='complete' && d.exists===false;
+    if(missingFile && ledger?.id!==d.id) throw Error('SCRIPT_DOWNLOAD: missing native file lacks persisted ID');
+    return {key:item.key,url:item.url,filename:item.filename,state:missingFile?'missing_file':d.state,path:d.filename||'',error:d.error||'',id:d.id,idBound,extensionOwned,managed,fileSize:d.fileSize??-1,canResume:!!d.canResume,ledger,relative,ledgerKey};
   };
   if(action==='script_download_status') {
     const receipts=[];
@@ -1270,23 +1295,27 @@ async function nativeChapterCommand(action,payload,tab) {
     await verify(); return {receipts};
   }
   if(action==='script_download_start') {
-    const interval=Math.max(1000,Math.min(25000,Number(payload.interval_ms)||1500));
+    const interval=Math.max(1000,Number(payload.interval_ms)||1500);
+    if(!Number.isFinite(interval))throw Error('SCRIPT_DOWNLOAD: invalid request pacing');
     for(const item of payload.items) {
       await verify();
       const r=await receipt(item);
-      if(r.state==='interrupted') {
-        if(r.canResume && ['NETWORK_FAILED','NETWORK_TIMEOUT','NETWORK_DISCONNECTED'].includes(r.error) && (r.ledger?.resumes||0)<2) {
-          await checkedIO(call(chrome.storage.local,'set',{[r.ledgerKey]:{url:item.url,relative:r.relative,id:r.id,resumes:(r.ledger?.resumes||0)+1}}),'native download retry receipt',5000);
+      const networkFailure=r.state==='interrupted' && ['NETWORK_FAILED','NETWORK_TIMEOUT','NETWORK_DISCONNECTED'].includes(r.error);
+      if(r.state==='interrupted' && !networkFailure) continue; // never retry a source denial through another method
+      if(networkFailure && r.canResume && (r.ledger?.resumes||0)<2) {
+          await checkedIO(call(chrome.storage.local,'set',{[r.ledgerKey]:{...r.ledger,url:item.url,relative:r.relative,id:r.id,resumes:(r.ledger?.resumes||0)+1}}),'native download retry receipt',5000);
           await checkedIO(call(chrome.downloads,'resume',r.id),'native download resume',5000);
           await sleep(interval);
-        }
-        continue;
+          continue;
       }
-      if(r.state!=='pending') continue;
-      // If start ACK was lost, never issue a second download. Native history may
-      // populate after a delay; status polling can recover the exact path.
-      if(r.ledger) continue;
-      const intent={url:item.url,relative:r.relative};
+      // A terminal, ID-bound missing file or failed network transfer can be
+      // replaced without touching any other browser download. An unacknowledged
+      // intent remains ambiguous; never start a second download blindly.
+      const replace=r.state==='missing_file'||networkFailure;
+      if(!replace && r.state!=='pending') continue;
+      if(replace && (!r.idBound||!r.extensionOwned&&!r.managed))throw Error('SCRIPT_DOWNLOAD: cannot replace unowned terminal receipt');
+      if(!replace && r.ledger) continue;
+      const intent={url:item.url,relative:r.relative,...(replace?{superseded:[...(r.ledger?.superseded||[]),r.id]}:{})};
       await checkedIO(call(chrome.storage.local,'set',{[r.ledgerKey]:intent}),'native download intent',5000);
       const id=await checkedIO(call(chrome.downloads,'download',{url:item.url,filename:r.relative,saveAs:false,conflictAction:'uniquify'}),'native download start',10000);
       await checkedIO(call(chrome.storage.local,'set',{[r.ledgerKey]:{...intent,id}}),'native download receipt',5000);
@@ -2110,6 +2139,7 @@ chrome.runtime.onMessage.addListener((m,_sender,respond) => {
       capture:captureDiagnostics()});
   }
 });
+
 
 
 
