@@ -1,4 +1,5 @@
 
+
 /* One selected real browser tab + authenticated loopback Python. No automation stealth. */
 let state = null;
 let polling = false;
@@ -191,14 +192,33 @@ const normalizeResourceUrl = raw => {
   try { const u = new URL(String(raw || '').trim()); u.hash = ''; return u.href; }
   catch { return ''; }
 };
+// A safe URL is NOT an independent network permission. These syntactic
+// checks only admit a candidate already proved by a scoped reader DOM slot.
+const safeReaderHttps = raw => {
+  try { const u=new URL(raw); return u.protocol==='https:' && !!u.hostname && !u.username && !u.password && !u.port; }
+  catch { return false; }
+};
+// Unknown CDN events retain bounded metadata, never eagerly acquire bytes.
+// The exact reader slot must authorize any later read in this managed tab.
+let scopedResourceDocument=null;
+const scopedImageResponses=new Map();
+const scopedImageRequestKeys=new Map();
 const imagePermission = raw => {
   const normalized = normalizeResourceUrl(raw);
   if (!normalized || !normalized.startsWith('https://')) return false;
   const origin = new URL(normalized).origin;
   const permitted = chrome.runtime.getManifest().host_permissions || [];
-  return permitted.some(p => p === origin + '/*');
+  return permitted.some(p => {
+    if(p===origin+'/*') return true;
+    const m=/^https:\/\/\*\.([a-z0-9.-]+)\/\*$/i.exec(p);
+    const h=new URL(normalized).hostname;
+    return !!m && !new URL(normalized).port && (h===m[1].toLowerCase() || h.endsWith('.'+m[1].toLowerCase()));
+  });
 };
 function clearImageMemory() {
+  scopedResourceDocument=null;
+  scopedImageResponses.clear();
+  scopedImageRequestKeys.clear();
   imageRequests.clear();
   imageByRequest.clear();
   imageNetworkStatus.clear();
@@ -296,6 +316,23 @@ if (chrome.debugger?.onEvent?.addListener) {
       }
       return;
     }
+    // Record only metadata for unknown HTTPS image hosts during an opted-in
+    // reader session. No host grants, fetches or byte capture are added here.
+    if (method==='Network.responseReceived' && params.type==='Image' &&
+        scopedResourceDocument?.tabId===source.tabId && safeReaderHttps(params.response?.url)) {
+      const url=normalizeResourceUrl(params.response.url);
+      const key=JSON.stringify([url,params.frameId||'',params.loaderId||'']);
+      scopedImageResponses.set(key,{id:params.requestId,status:Number(params.response.status)||0,finished:false});
+      scopedImageRequestKeys.set(params.requestId,key);
+      for(const m of [scopedImageResponses,scopedImageRequestKeys]) if(m.size>2000)m.delete(m.keys().next().value);
+    } else if(method==='Network.loadingFinished'||method==='Network.loadingFailed') {
+      const key=scopedImageRequestKeys.get(params.requestId), observed=scopedImageResponses.get(key);
+      if(observed?.id===params.requestId) {
+        observed.finished=method==='Network.loadingFinished';
+        observed.failed=method==='Network.loadingFailed';
+      }
+      scopedImageRequestKeys.delete(params.requestId);
+    }
     if (method === 'Network.responseReceived' && params.type === 'Image' &&
         imagePermission(params.response?.url)) {
       const url = normalizeResourceUrl(params.response.url);
@@ -383,6 +420,41 @@ async function recoverExistingPageSnapshot() {
   } catch(e) { console.debug('Browser page snapshot did not expose original images:',String(e)); }
 }
 
+// Caller MUST have just proved this exact decoded image in its reader DOM.
+// CDP is used solely to read bytes already delivered in that normal document.
+// Unknown hosts require top-frame evidence and never trigger a network GET.
+async function scopedReaderOriginal(key,tabId,expected) {
+  if(!safeReaderHttps(key)||state?.tabId!==tabId||!inspectedReady||inspectedTabId!==tabId||
+     scopedResourceDocument?.tabId!==tabId||scopedResourceDocument?.expected!==expected) return {};
+  const bounded=b=>typeof b==='string'&&b.length>0&&b.length<=MAX_IMAGE_BYTES*4/3+8&&/^[A-Za-z0-9+/]+={0,2}$/.test(b);
+  const known=imagePermission(key);
+  try {
+    const tree=await checkedIO(cdp('Page.getResourceTree'),'scoped reader loaded tree',8000);
+    const frame=tree?.frameTree?.frame;
+    if(!frame?.id)return {};
+    const observed=scopedImageResponses.get(JSON.stringify([key,frame.id,frame.loaderId||'']));
+    if(observed?.status>=400)return {status:observed.status};
+    if(observed?.failed)return {failed:true};
+    const entry=(tree.frameTree.resources||[]).find(r=>r.type==='Image'&&normalizeResourceUrl(r.url)===key);
+    if(entry) {
+      try {
+        const raw=await checkedIO(cdp('Page.getResourceContent',{frameId:frame.id,url:entry.url}),'scoped reader delivered image',8000);
+        if(raw?.base64Encoded&&bounded(raw.content)) {
+          if(known)storeOriginalImage(key,raw.content);
+          return {body:raw.content};
+        }
+      } catch(e) {console.debug('Scoped reader resource expired:',String(e));}
+    }
+    if(observed?.finished&&observed.status>=200&&observed.status<300) {
+      const raw=await checkedIO(cdp('Network.getResponseBody',{requestId:observed.id}),'scoped reader observed image',8000);
+      if(raw?.base64Encoded&&bounded(raw.body)) {
+        if(known)storeOriginalImage(key,raw.body);
+        return {body:raw.body};
+      }
+    }
+  } catch(e) {console.debug('Scoped reader original unavailable:',String(e));}
+  return {};
+}
 async function browserLoadedImage(url) {
   if (!imagePermission(url)) return null;
   if (!inspectedReady) {
@@ -802,7 +874,7 @@ function nativeAllowedImage(raw) {
   try {
     const u=new URL(raw);
     if(u.protocol!=='https:' || u.username || u.password || u.port) return false;
-    return (chrome.runtime.getManifest().host_permissions||[]).some(p=>p==='https://'+u.hostname+'/*');
+    return imagePermission(u.href);
   } catch {return false;}
 }
 // Permanent CORS warning: successful <img> rendering or HTTP 200 does NOT
@@ -815,7 +887,7 @@ function scriptCapabilities() {
   const scripting=!!chrome.scripting?.executeScript;
   return {revision:'native-chapter-download-v2',
     native:scripting && !!chrome.downloads?.download && !!chrome.downloads?.search,
-    orderedDom:scripting,
+    orderedDom:scripting, scopedReaderResources:1,
     loadedResource:scripting && !!chrome.debugger?.attach && !!chrome.debugger?.sendCommand};
 }
 // Provider-independent ordered DOM acquisition. A stable page identity is not a
@@ -865,6 +937,7 @@ async function orderedDomCommand(action,payload,tab) {
     }
     await checkDocument(nonce);
     orderedDomPlan={tabId,expected,nonce,items:plan.items,roots:payload.reader_selectors,token:null};
+    scopedResourceDocument={tabId,expected,mode:"ordered-dom"};
     return plan;
   }
   const plan=orderedDomPlan, item=payload.item;
@@ -875,7 +948,7 @@ async function orderedDomCommand(action,payload,tab) {
   await checkDocument(plan.nonce);
   const receipt=(state,extra={})=>({key:item.key,url:item.url,state,...extra});
   // Read only the declared img, never other DOM nodes or site internals.
-  const inspect=async (selector,roots,expected,position,mode,prior,allowed,maxBytes)=>{
+  const inspect=async (selector,roots,expected,position,mode,prior,maxBytes)=>{
     // Chrome can return an InjectionResult without result when an injected
     // function throws. Keep every page-side outcome serializable, including
     // failures before the old canvas try/catch (selector/scroll/layout).
@@ -926,8 +999,8 @@ async function orderedDomCommand(action,payload,tab) {
       if(visible.some(v=>v.src!==chosen.src)) {
         if(visible.length>4||chosen.width*chosen.height>36000000)
           return {state:'pending',reason:'Native slot ambiguous (comparison limit) '+slotDetails()};
-        const allowedSource=v=>{try{const u=new URL(v.src);return u.protocol==='blob:'?u.origin===location.origin:u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&allowed.includes(u.hostname);}catch{return false;}};
-        if(!visible.every(allowedSource)) return {state:'denied',reason:'Duplicate slot contains an undeclared source'};
+        const allowedSource=v=>{try{const u=new URL(v.src);return u.protocol==='blob:'?u.origin===location.origin:u.protocol==='https:'&&!!u.hostname&&!u.username&&!u.password&&!u.port;}catch{return false;}};
+        if(!visible.every(allowedSource)) return {state:'denied',reason:'Duplicate slot contains an invalid URL or foreign blob'};
         const fingerprint=async v=>{
           const canvas=document.createElement('canvas');
           try {
@@ -957,7 +1030,7 @@ async function orderedDomCommand(action,payload,tab) {
     if(u.protocol==='blob:') {
       if(u.origin!==location.origin) return {state:'denied',reason:'Foreign blob origin'};
     } else if(u.protocol==='https:') {
-      if(u.username||u.password||u.port||!allowed.includes(u.hostname)) return {state:'denied',reason:'Image host not declared by adapter'};
+      if(!u.hostname||u.username||u.password||u.port) return {state:'denied',reason:'Invalid reader HTTPS source'};
     } else return {state:'unavailable',reason:'Unsupported image scheme'};
     if(mode==='inspect') return {state:'loaded',src,width,height};
     if(!prior||src!==prior.src||width!==prior.width||height!==prior.height) return {state:'pending'};
@@ -995,11 +1068,10 @@ async function orderedDomCommand(action,payload,tab) {
       return {state:e?.name==='SecurityError'?'denied':'unavailable',reason:phase+': '+String(e?.name||'Error')+': '+String(e?.message||e)};
     }
   };
-  const allowed=(chrome.runtime.getManifest().host_permissions||[]).filter(p=>/^https:\/\/[^/*]+\/\*$/.test(p)).map(p=>new URL(p.replace(/\*$/,'')).hostname);
   const callInspect=async (mode,prior=null)=>{
     // DOM-only operations do not need the site's JS world. Isolate them from
     // overridden page globals; retain MAIN for existing authorized blob/canvas export.
-    const result=await checkedIO(chrome.scripting.executeScript({target,world:mode==='export'?'MAIN':'ISOLATED',func:inspect,args:[item.selector,plan.roots,expected,false,mode,prior,allowed,MAX_IMAGE_BYTES]}),'ordered DOM '+mode,35000);
+    const result=await checkedIO(chrome.scripting.executeScript({target,world:mode==='export'?'MAIN':'ISOLATED',func:inspect,args:[item.selector,plan.roots,expected,false,mode,prior,MAX_IMAGE_BYTES]}),'ordered DOM '+mode,35000);
     await checkDocument(plan.nonce);
     const v=result?.[0]?.result;
     if(!v||typeof v.state!=='string') {
@@ -1023,15 +1095,11 @@ async function orderedDomCommand(action,payload,tab) {
     const status=imageNetworkStatus.get(key)||imageWebRequestStatus.get(key);
     if(status?.status>=400) return receipt('denied',{reason:'HTTP '+status.status});
     let body=capturedImages.get(key)?.base64;
-    if(!body && inspectedReady && inspectedTabId===tabId) {
-      try {
-        const tree=await checkedIO(cdp('Page.getResourceTree'),'ordered DOM loaded tree',8000);
-        const resource=findFrameResource(tree.frameTree,key);
-        if(resource) {
-          const raw=await checkedIO(cdp('Page.getResourceContent',resource),'ordered DOM loaded resource',8000);
-          if(raw?.base64Encoded && storeOriginalImage(key,raw.content))body=raw.content;
-        }
-      } catch(e) {console.debug('Ordered DOM original bytes unavailable:',String(e));}
+    if(!body) {
+      const original=await scopedReaderOriginal(key,tabId,expected);
+      if(original.status>=400)return receipt('denied',{reason:'HTTP '+original.status});
+      if(original.failed)return receipt('pending',{reason:'Reader image network request failed'});
+      body=original.body;
     }
     if(body) {
       const now=await callInspect('inspect');
@@ -1040,7 +1108,11 @@ async function orderedDomCommand(action,payload,tab) {
     }
   }
   const result=await callInspect('export',dom);
-  if(result.state==='complete' && (!result.base64||result.base64.length>MAX_IMAGE_BYTES*4/3+8)) throw Error('ORDERED_DOM: invalid transfer size');
+  if(result.state==='complete') {
+    if(!result.base64||result.base64.length>MAX_IMAGE_BYTES*4/3+8) throw Error('ORDERED_DOM: invalid transfer size');
+    const now=await callInspect('inspect');
+    if(now.state!=='loaded'||now.src!==dom.src||now.width!==dom.width||now.height!==dom.height)return receipt('pending');
+  }
   return {...result,key:item.key,url:item.url};
 }
 
@@ -1079,7 +1151,7 @@ async function nativeChapterCommand(action,payload,tab) {
   if(action==='script_resource_prepare') {
     await checkedIO(attachSelectedTab(),'attach normal reader response observer',10000);
     if(!inspectedReady || inspectedTabId!==tabId) throw Error('SCRIPT_RESOURCE: selected-tab response inspection unavailable');
-    await verify(); return {ready:true};
+    await verify(); scopedResourceDocument={tabId,expected,mode:'loaded-resource'}; return {ready:true};
   }
   if(action==='script_scroll') {
     const result=await checkedIO(chrome.scripting.executeScript({target,func:(reset,selectors,wanted)=>{
@@ -1106,11 +1178,12 @@ async function nativeChapterCommand(action,payload,tab) {
     await verify();
     if(!plan || canonicalPage(plan.url)!==expected || !Array.isArray(plan.items) || !plan.items.length || plan.items.length>2000)
       throw Error('SCRIPT_DOWNLOAD: invalid native catalog');
+    const loadedOnly=scopedResourceDocument?.mode==='loaded-resource'&&scopedResourceDocument.tabId===tabId&&scopedResourceDocument.expected===expected;
     for(const [i,x] of plan.items.entries()) {
-      if(x.key!==String(i+1) || x.order!==i+1 || !new RegExp('^'+String(i+1).padStart(4,'0')+'\\.(jpg|jpeg|png|webp|avif|gif|bmp)$').test(x.filename) || !nativeAllowedImage(x.url))
+      if(x.key!==String(i+1) || x.order!==i+1 || !new RegExp('^'+String(i+1).padStart(4,'0')+'\\.(jpg|jpeg|png|webp|avif|gif|bmp)$').test(x.filename) || !(loadedOnly?safeReaderHttps(x.url):nativeAllowedImage(x.url)))
         throw Error('SCRIPT_DOWNLOAD: invalid adapter download command');
     }
-    nativeChapterPlan={tabId,url:expected,items:plan.items};
+    nativeChapterPlan={tabId,url:expected,items:plan.items,loadedOnly};
     return plan;
   }
   if(!nativeChapterPlan || nativeChapterPlan.tabId!==tabId || nativeChapterPlan.url!==expected || !/^[a-f0-9]{32}$/.test(payload.token||'') || !Array.isArray(payload.items) || !payload.items.length || payload.items.length>6)
@@ -1119,7 +1192,10 @@ async function nativeChapterCommand(action,payload,tab) {
     const match=nativeChapterPlan.items[Number(x.order)-1];
     if(!match || ['key','order','url','filename'].some(k=>match[k]!==x[k])) throw Error('SCRIPT_DOWNLOAD: command differs from adapter plan');
   }
+  if(action.startsWith('script_download_') && (nativeChapterPlan.loadedOnly||payload.items.some(x=>!nativeAllowedImage(x.url))))
+    throw Error('SCRIPT_DOWNLOAD: independent download requires declared host and native plan');
   if(action==='script_resource_position' || action==='script_resource_read') {
+    if(!nativeChapterPlan.loadedOnly) throw Error('SCRIPT_RESOURCE: loaded-resource plan required');
     if(payload.items.length!==1) throw Error('SCRIPT_RESOURCE: one ordered resource per response');
     if(!inspectedReady || inspectedTabId!==tabId) throw Error('SCRIPT_RESOURCE: selected-tab response observer detached');
     const item=payload.items[0];
@@ -1141,19 +1217,15 @@ async function nativeChapterCommand(action,payload,tab) {
     const key=normalizeResourceUrl(item.url);
     const http=imageNetworkStatus.get(key)||imageWebRequestStatus.get(key);
     if(http?.status>=400) return {key:item.key,url:item.url,state:'denied',status:http.status};
-    let body=capturedImages.get(key)?.base64;
+    let body=dom.loaded?capturedImages.get(key)?.base64:null;
     // Only read already-delivered bytes. Never re-request a failed CDN URL,
     // change referrer/cookies, bypass CORS, or alter source access decisions.
     if(!body && dom.loaded) {
-      try {
-        const tree=await checkedIO(cdp('Page.getResourceTree'),'inspect loaded resource tree',10000);
-        const r=findFrameResource(tree.frameTree,key);
-        if(r) {
-          const bytes=await checkedIO(cdp('Page.getResourceContent',r),'read already loaded image',10000);
-          if(bytes?.base64Encoded && storeOriginalImage(key,bytes.content)) body=bytes.content;
-        }
-      } catch(e) {if(/Selected-tab browser API stalled/.test(String(e))) throw e;}
-      if(!body) {
+      const original=await scopedReaderOriginal(key,tabId,expected);
+      if(original.status>=400)return {key:item.key,url:item.url,state:'denied',status:original.status};
+      if(original.failed)return {key:item.key,url:item.url,state:'pending'};
+      body=original.body;
+      if(!body && imagePermission(key)) {
         await checkedIO(recoverExistingPageSnapshot(),'read loaded page snapshot',15000);
         body=capturedImages.get(key)?.base64;
       }
@@ -1246,7 +1318,8 @@ async function execute(job) {
   // Provider-neutral metadata UI operation. Selectors come from the local adapter.
   // Exactly one visible, enabled button, on the already managed document.
   // One shot only: a lost acknowledgement is never a reason to click again.
-  if (action === 'catalog_button') {
+  if (action === 'catalog_button' || action === 'catalog_navigate_button') {
+    const navigation=action==='catalog_navigate_button';
     const tabId=state.tabId;
     const before=await checkedIO(tabsGet(tabId),'catalog document',5000);
     if (!sourceMatches(before.url) || before.status==='loading' ||
@@ -1256,6 +1329,7 @@ async function execute(job) {
         (text!==null && text!==undefined && (typeof text!=='string' || text.length>100)))
       throw Error('Invalid catalog control selector');
     if (!chrome.scripting?.executeScript) throw Error('Catalog button requires Chrome/Edge');
+    if(navigation) { clearImageMemory(); nativeChapterPlan=null; orderedDomPlan=null; }
     const result=await checkedIO(chrome.scripting.executeScript({target:{tabId},
       func:(selector,text,expected)=>{
         if(location.href!==expected) throw Error('Catalog document changed');
@@ -1269,7 +1343,8 @@ async function execute(job) {
       },args:[selector,text,before.url]}),'catalog button click',10000);
     const receipt=result?.[0]?.result;
     const after=await checkedIO(tabsGet(tabId),'catalog document after click',5000);
-    if(!receipt?.clicked || state.tabId!==tabId || canonicalPage(after.url)!==canonicalPage(before.url))
+    if(!receipt?.clicked || state.tabId!==tabId || !sourceMatches(after.url) ||
+       (navigation ? new URL(after.url).origin!==new URL(before.url).origin : canonicalPage(after.url)!==canonicalPage(before.url)))
       throw Error('Catalog button outcome unverified');
     return receipt;
   }
@@ -2035,5 +2110,6 @@ chrome.runtime.onMessage.addListener((m,_sender,respond) => {
       capture:captureDiagnostics()});
   }
 });
+
 
 

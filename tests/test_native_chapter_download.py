@@ -75,5 +75,9 @@ class NativeChapterTests(unittest.TestCase):
         self.assertEqual(_validate_plan({'url':url,'items':[item]},url,bridge,500),[item])
         for bad in ({**item,'filename':'0002.jpg'},{**item,'url':'https://wrong.example.test/a.jpg'},{**item,'key':'2'}):
             with self.assertRaises(RuntimeError):_validate_plan({'url':url,'items':[bad]},url,bridge,500)
+        unknown={**item,'url':'https://rotating.example.net/a.jpg'}
+        self.assertEqual(_validate_plan({'url':url,'items':[unknown]},url,bridge,500,transport='loaded-resource'),[unknown])
+        bridge.allowed_cdn={'*.example.test'}
+        self.assertEqual(_validate_plan({'url':url,'items':[item]},url,bridge,500),[item])
         self.assertFalse(enabled(SimpleNamespace()));self.assertTrue(enabled(SimpleNamespace(CHAPTER_DOWNLOAD_JS='test')))
 if __name__=='__main__':unittest.main()

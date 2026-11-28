@@ -1,4 +1,5 @@
 
+
 """Opt-in chapter-level browser downloads. Existing capture strategy is untouched."""
 from __future__ import annotations
 
@@ -24,8 +25,8 @@ from __future__ import annotations
 # exclude ads, banners, placeholders, and duplicate non-reader DOM elements.
 # Never guess missing URLs, chapter counts, or page order. Use native chapter
 # discovery functions for the actual chapter list, canonical URL and labels.
-# Declare ALLOWED_HOSTS, BRIDGE_IMAGE_HOSTS, EXTENSION_MATCHES and READER_SELECTORS
-# accurately. Use ordinary authorized HTTPS image URLs, not data/blob/canvas,
+# Declare ALLOWED_HOSTS, EXTENSION_MATCHES and READER_SELECTORS accurately.
+# Declare BRIDGE_IMAGE_HOSTS for independent/native requests (see scoped modes below). Use ordinary authorized HTTPS image URLs, not data/blob/canvas,
 # login bypasses, or hidden content. Use legacy mode if this contract does not
 # fit. Optional script_download_expected(html, url) independently returns
 # [(key, url), ...] in exact order for cross-checking the injected plan.
@@ -72,6 +73,19 @@ from __future__ import annotations
 # creates one verified chapter ZIP locally and passes the existing ordered files
 # to the unchanged GitHub publisher. No browser download prompts or external CDN.
 # All selectors, chapter URLs, and native catalog proof remain in the adapter.
+# Optional prepare_ordered_dom_slot(page, chapter_url, ordinal) may operate
+# only the site's normal reader controls to mount a virtualized image before
+# the generic ordered-DOM transport runs. Its declared total must be proven by
+# the native progress/catalog DOM; the adapter must never guess image URLs.
+# Native button-driven catalogs may use catalog_button (same document) or
+# catalog_navigate_button (same source scope; verify destination in adapter).
+# BRIDGE_IMAGE_HOSTS is optional for ordered-dom and loaded-resource reads of
+# already-delivered HTTPS bytes. No predeclared CDN is required for a decoded
+# image proven by the exact scoped reader slot and managed document. Unknown
+# hosts use top-frame resource evidence or matching completed network response
+# metadata, never an independent request. Keep explicit bounded host grants for
+# native/legacy downloads and optional eager capture of known hosts. Do not use
+# all-sites grants, broaden source navigation, disable CORS or fetch unknown URLs.
 # === END PERMANENT ADAPTER CONTRACT ===
 import base64, hashlib, io, json, os, re, time, uuid, zipfile
 from pathlib import Path
@@ -85,7 +99,7 @@ def enabled(adapter):
     return isinstance(getattr(adapter, 'CHAPTER_DOWNLOAD_JS', None), str) and bool(adapter.CHAPTER_DOWNLOAD_JS.strip())
 
 
-def _validate_plan(plan, chapter_url, bridge, limit):
+def _validate_plan(plan, chapter_url, bridge, limit, *, transport="native"):
     if not isinstance(plan, dict) or plan.get('url') != chapter_url:
         raise RuntimeError('SCRIPT_DOWNLOAD: wrong chapter document')
     items=plan.get('items')
@@ -96,9 +110,15 @@ def _validate_plan(plan, chapter_url, bridge, limit):
             or not re.fullmatch(rf'{i:04d}\.(?:jpg|jpeg|png|webp|avif|gif|bmp)', str(item.get('filename','')))):
             raise RuntimeError('SCRIPT_DOWNLOAD: invalid ordered filename or ordinal')
         url=item.get('url',''); u=urlsplit(url)
-        if u.scheme!='https' or u.username or u.password or u.port or u.hostname not in ({bridge.allowed_site}|bridge.allowed_cdn):
-            raise RuntimeError('SCRIPT_DOWNLOAD: image URL not explicitly authorized by adapter')
-        bridge.validate_image(url)
+        if u.scheme!='https' or not u.hostname or u.username or u.password or u.port:
+            raise RuntimeError('SCRIPT_DOWNLOAD: invalid reader HTTPS URL')
+        if transport!='loaded-resource':
+            allowed=getattr(bridge,'image_host_allowed',None)
+            if not (allowed(u.hostname) if callable(allowed) else u.hostname==bridge.allowed_site or any(u.hostname==h or (h.startswith('*.') and (u.hostname==h[2:] or u.hostname.endswith('.'+h[2:]))) for h in bridge.allowed_cdn)):
+                raise RuntimeError('SCRIPT_DOWNLOAD: image URL not explicitly authorized by adapter')
+            bridge.validate_image(url)
+        # Loaded-resource receives bytes only after the extension proves the
+        # exact URL in the current decoded reader DOM; this is NOT fetch permission.
     return items
 
 
@@ -231,7 +251,11 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
         deadline=time.monotonic()+60; next_position=0.0; last_reason=None
         while True:
             position=time.monotonic()>=next_position
-            if position: next_position=time.monotonic()+5
+            if position:
+                next_position=time.monotonic()+5
+                prepare=getattr(adapter,'prepare_ordered_dom_slot',None)
+                if callable(prepare):
+                    prepare(page,url,x['order'])
             r=bridge.rpc('script_dom_read',{'url':url,'token':token,'item':x,'position':position},timeout=120)
             if r.get('key')!=x['key'] or r.get('url')!=x['url']:
                 raise RuntimeError('ORDERED_DOM: mismatched page receipt')
@@ -290,7 +314,7 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
         time.sleep(.25 if not info.get('atBottom') else .6)
     else: raise RuntimeError('SCRIPT_DOWNLOAD: reader bottom did not stabilize')
     plan=bridge.rpc('script_plan',{'url':chapter_url,'digest':hashlib.sha256(adapter.CHAPTER_DOWNLOAD_JS.strip().encode('utf-8')).hexdigest()},timeout=35)
-    items=_validate_plan(plan,chapter_url,bridge,int(config['max_pages_per_chapter']))
+    items=_validate_plan(plan,chapter_url,bridge,int(config['max_pages_per_chapter']),transport=transport)
     # Independently reconcile with the adapter's native HTML image catalog when supplied.
     expected=getattr(adapter,'script_download_expected',None)
     if callable(expected) and expected(page.content(),chapter_url)!=[(x['key'],x['url']) for x in items]:
@@ -395,5 +419,6 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
         raise RuntimeError('SCRIPT_DOWNLOAD: invalid final manifest order')
     event('SCRIPT_DOWNLOAD_COMPLETE',chapter=chapter.chapter_id,images=len(files))
     return files,{'chapter_id':chapter.chapter_id,'label':source_title,'chapter_title':source_title,'original_url':chapter_url,'images':manifest,'total_images':len(files),'created_at':utc()}
+
 
 

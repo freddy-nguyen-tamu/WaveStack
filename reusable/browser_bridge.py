@@ -1,3 +1,4 @@
+
 """Paired, loopback-only WebExtension transport for an already-open normal browser.
 
 The Python bridge never controls a browser through WebDriver or CDP. A separate,
@@ -160,9 +161,12 @@ class LocalBridge:
             raise BrowserBridgeError('Chapter navigation outside the selected source domain')
         return url
 
+    def image_host_allowed(self, host):
+        return bool(host) and (host == self.allowed_site or any(host == h or (h.startswith('*.') and (host == h[2:] or host.endswith('.'+h[2:]))) for h in self.allowed_cdn))
+
     def validate_image(self, url):
         parsed = urlsplit(url)
-        if parsed.scheme != 'https' or parsed.hostname not in ({self.allowed_site} | self.allowed_cdn):
+        if parsed.scheme != 'https' or not self.image_host_allowed(parsed.hostname):
             if not self.rendered_only_selector(url):
                 raise BrowserBridgeError('Image host not authorized by the site adapter: ' + str(parsed.hostname))
         return url
@@ -174,7 +178,7 @@ class LocalBridge:
             port = parsed.port
         except (ValueError, TypeError):
             return None
-        if parsed.hostname in ({self.allowed_site} | self.allowed_cdn):
+        if self.image_host_allowed(parsed.hostname):
             return None
         if (parsed.scheme == 'https' and not parsed.username and not parsed.password
                 and port is None and self.rendered_image_selector
@@ -1030,7 +1034,12 @@ def source_extension_context(data_dir: Path, source_url: str, *,
             result=bridge.rpc('script_capabilities', {}, timeout=30)
             if result.get('revision')!='native-chapter-download-v2':
                 raise BrowserBridgeError('SCRIPT_DOWNLOAD: reload current Chrome/Edge extension')
-            if getattr(adapter,'CHAPTER_DOWNLOAD_TRANSPORT','native')=='ordered-dom':
+            mode=getattr(adapter,'CHAPTER_DOWNLOAD_TRANSPORT','native')
+            if mode in ('ordered-dom','loaded-resource') and result.get('scopedReaderResources')!=1:
+                raise BrowserBridgeError('SCRIPT_DOWNLOAD: scoped reader resource transport outdated; reload current Chrome/Edge extension')
+            if mode in ('ordered-dom','loaded-resource'):
+                print('BROWSER_SCOPED_READER_RESOURCES: READY (CDN declaration optional for already-loaded images)',flush=True)
+            if mode=='ordered-dom':
                 if result.get('orderedDom') is not True:
                     raise BrowserBridgeError('ORDERED_DOM: reload current Chrome/Edge extension')
                 print('BROWSER_ORDERED_DOM_MODE: READY',flush=True)
@@ -1117,3 +1126,4 @@ def ensure_generated_extensions(root, adapter, port):
             if not target_file.exists() or target_file.read_bytes() != raw:
                 target_file.write_bytes(raw)
     return target
+

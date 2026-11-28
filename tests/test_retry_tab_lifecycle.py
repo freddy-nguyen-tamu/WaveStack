@@ -20,7 +20,7 @@ class RetryTabLifecycle(unittest.TestCase):
                 def rpc(action,payload,timeout):
                     calls.append(action)
                     if action=='script_capabilities':
-                        return {'revision':'native-chapter-download-v2','loadedResource':True}
+                        return {'revision':'native-chapter-download-v2','loadedResource':True,'scopedReaderResources':1}
                     if release_failure: raise RuntimeError('extension gone')
                     return {'closed':True,'tab_id':7}
                 fake.rpc.side_effect=rpc

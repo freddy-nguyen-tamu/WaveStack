@@ -1,3 +1,4 @@
+
 import unittest
 from unittest.mock import patch, Mock
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ class PredeployCleanupTests(unittest.TestCase):
             bridge.cleanup_before_deployment('https://example.com/')
         self.assertIn('UNCONFIRMED',out.call_args.args[0])
 
+@unittest.skipUnless(adapter.SOURCE_NAME=='hentairead-omodume-box-53','active adapter is another site')
 class NewAdapterTests(unittest.TestCase):
     def test_single_chapter_catalog_and_separate_identity(self):
         url=adapter.DEFAULT_START_URL
@@ -44,3 +46,4 @@ class NewAdapterTests(unittest.TestCase):
         self.assertIsNone(adapter._chapter_url('https://hentairead.com/hentai/dekaketsu-powerhara-tenchou-ni-shiboraretai/english/'))
         self.assertEqual(adapter.ARCHIVED_SOURCE_CHAPTER_COUNT,1)
         self.assertEqual(adapter._SERIES_TITLE,'Mato Seihei no Slave Omodume Box 53')
+

@@ -1,4 +1,5 @@
 
+
 """Generate installed extension manifests from provider-neutral source templates.
 
 The reusable bridge never stores a website host or comic path. Only the active
@@ -16,7 +17,7 @@ def _hosts(adapter):
     raw = tuple(getattr(adapter, 'ALLOWED_HOSTS', ())) + tuple(getattr(adapter,'BRIDGE_IMAGE_HOSTS', ()))
     out=[]
     for host in raw:
-        if (isinstance(host,str) and re.fullmatch(r'[A-Za-z0-9.-]+',host) and
+        if (isinstance(host,str) and re.fullmatch(r'(?:\*\.)?[A-Za-z0-9.-]+',host) and (not host.startswith('*.') or (host in getattr(adapter,'BRIDGE_IMAGE_HOSTS',()) and host[2:].count('.')>=1)) and
                 '..' not in host and host not in out):
             out.append(host)
         else:
@@ -73,5 +74,6 @@ def generate_installed_manifests(root: Path, adapter, *, port: int = 18765):
             target.write_text(serialized,encoding='utf-8')
             if browser not in changed: changed.append(browser)
     return changed
+
 
 
