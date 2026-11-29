@@ -1,3 +1,4 @@
+
 /* One selected real browser tab + authenticated loopback Python. No automation stealth. */
 let state = null;
 let polling = false;
@@ -981,7 +982,26 @@ async function orderedDomCommand(action,payload,tab) {
     };
     const entries=list.map(e=>({e,...describe(e)}));
     const slotDetails=()=>JSON.stringify({phase:mode,selector,roots:roots.map(s=>({selector:s,count:document.querySelectorAll(s).length})),matches:list.length,elements:entries.slice(0,6).map(v=>({tag:v.e.tagName,connected:v.e.isConnected!==false,invalidAncestor:!!v.e.closest('noscript,script'),visible:v.visible,layout:v.layout,decoded:v.decoded,ready:v.ready,width:v.width,height:v.height,top:v.top,protocol:v.src?.split(':')[0]||'',sourceGroup:v.src?entries.findIndex(w=>w.src===v.src):null}))});
-    if(!list.length) return {state:'pending',reason:'Native slot temporarily absent '+slotDetails()};
+    if(!list.length) {
+      // A virtualized reader can have a native slot wrapper before its IMG
+      // exists. Only position the exact parent of an adapter-declared direct
+      // child image selector. Never treat the wrapper itself as image proof.
+      if(mode==='position') {
+        const split=selector.lastIndexOf(' > ');
+        if(split>0 && /^img(?:[.\[#]|$)/i.test(selector.slice(split+3))) {
+          const parentSelector=selector.slice(0,split);
+          const anchors=[...new Set(readerRoots.flatMap(r=>[...r.querySelectorAll(parentSelector)]))];
+          if(anchors.length===1) {
+            const a=anchors[0];
+            if(a.isConnected!==false && a.tagName!=='IMG' && !a.closest('noscript,script') && typeof a.scrollIntoView==='function') {
+              a.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+              return {state:'positioned',strategy:'unmounted-slot-wrapper'};
+            }
+          }
+        }
+      }
+      return {state:'pending',reason:'Native slot temporarily absent '+slotDetails()};
+    }
     if(entries.some(v=>!v.valid)) return {state:'unavailable',reason:'Native slot invalid '+slotDetails()};
     phase='position';
     if(mode==='position') {
@@ -2186,6 +2206,8 @@ chrome.runtime.onMessage.addListener((m,_sender,respond) => {
       capture:captureDiagnostics()});
   }
 });
+
+
 
 
 

@@ -1,3 +1,4 @@
+
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),crypto=require('node:crypto');
 const src=fs.readFileSync(path.join(__dirname,'../reusable/browser_bridge_extension/background.js'),'utf8');
@@ -85,6 +86,20 @@ r=await exec('script_dom_read',payload);assert.equal(r.state,'complete');
 im.tagName='DIV';r=await exec('script_dom_read',payload);assert.equal(r.state,'unavailable');assert.match(r.reason,/"tag":"DIV"/);im.tagName='IMG';
 im.closest=()=>({});r=await exec('script_dom_read',payload);assert.equal(r.state,'unavailable');assert.match(r.reason,/"invalidAncestor":true/);im.closest=()=>null;
 await assert.rejects(exec('script_dom_read',{...payload,item:{...items[0],selector:'img'}}),/differs/);
+// Virtualized readers declare a wrapper even before the exact IMG is mounted.
+items[0].selector=':scope > div[data-index="1"] > img[data-index="1"]';
+await exec('script_dom_plan',{url,digest,reader_selectors:['.reader']});
+let mounted=false,wrapperPositions=0;
+const anchor={tagName:'DIV',isConnected:true,closest:()=>null,scrollIntoView:()=>{wrapperPositions++;mounted=true;}};
+const originalQuery=document.querySelectorAll;
+document.querySelectorAll=()=>[{querySelectorAll:sel=>sel===items[0].selector?(mounted?[im]:[]):sel===':scope > div[data-index="1"]'?[anchor]:[]}];
+r=await exec('script_dom_read',{...payload,item:items[0]});assert.equal(r.state,'complete');assert.equal(wrapperPositions,1);
+mounted=false;anchor.scrollIntoView=()=>{wrapperPositions++;};
+r=await exec('script_dom_read',{...payload,item:items[0]});assert.equal(r.state,'pending');assert.match(r.reason,/unmounted-slot-wrapper/);assert.equal(r.base64,undefined);
+document.querySelectorAll=originalQuery;
+
 canon='https://reader.example.test/chapter/2/';await assert.rejects(exec('script_dom_read',payload),/document replaced/);
 console.log('PASS original blob, revoked blob PNG, tainted canvas, loaded HTTPS, denial, host scope, pending load, route changes, wrong slot and document');})().catch(e=>{console.error(e);process.exitCode=1});
+
+
 

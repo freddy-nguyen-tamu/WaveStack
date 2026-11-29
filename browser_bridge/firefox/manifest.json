@@ -13,8 +13,12 @@
     "storage",
     "webRequest",
     "http://127.0.0.1:18765/*",
-    "https://toonily.com/*",
-    "https://data.tnlycdn.com/*"
+    "https://manhwaread.com/*",
+    "https://www.toongod.org/*",
+    "https://mangadna.com/*",
+    "https://toonz.to/*",
+    "https://i.tngcdn.com/*",
+    "https://cdn03.mangadna.com/*"
   ],
   "background": {
     "scripts": [
@@ -28,9 +32,10 @@
   "content_scripts": [
     {
       "matches": [
-        "https://toonily.com/serie/love-parameter-aeb8a349/*",
-        "https://toonily.com/serie/refrain-love-74e74ba2/*",
-        "https://toonily.com/serie/sweet-guy-ccbdcdd8/*"
+        "https://manhwaread.com/manhwa/red-light/*",
+        "https://www.toongod.org/webtoon/cohabitation/*",
+        "https://mangadna.com/manga/can-i-help-you-ajeossi/*",
+        "https://toonz.to/manga/loser-team-201/*"
       ],
       "js": [
         "content.js"

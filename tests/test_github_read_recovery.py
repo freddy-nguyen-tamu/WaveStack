@@ -1,3 +1,4 @@
+
 """Offline retry regressions: saved identity, read-only API, no unsafe write replay."""
 import unittest
 from types import SimpleNamespace
@@ -59,4 +60,30 @@ class GithubReadRecovery(unittest.TestCase):
         with patch.object(engine.requests,'request',return_value=response(503)) as request:
             self.assertEqual(engine.github_http('PUT',engine.GITHUB_API+'/repos/owner/repo','token').status_code,503)
             request.assert_called_once()
+    def test_truncated_response_and_content_decoding_retry(self):
+        from http.client import IncompleteRead
+        from urllib3.exceptions import ProtocolError
+        failure = requests.exceptions.ChunkedEncodingError(
+            ProtocolError('Connection broken', IncompleteRead(b'x'*3521,6719)))
+        for method in ('GET','HEAD'):
+            for exc in (failure, requests.exceptions.ContentDecodingError('incomplete compressed response')):
+                with self.subTest(method=method,error=type(exc).__name__),patch.object(engine.requests,'request',side_effect=[exc,response()]) as req:
+                    self.assertEqual(engine.github_http(method,engine.GITHUB_API+'/repos/owner/open-reader/git/blobs/test','token').status_code,200)
+                    self.assertEqual(req.call_count,2)
+                    self.assertEqual(req.call_args_list[0],req.call_args_list[1])
+                    self.assertEqual(engine.event.call_args_list[-2].kwargs['reason'],type(exc).__name__)
+    def test_truncated_response_exhaustion(self):
+        with patch.object(engine.requests,'request',side_effect=requests.exceptions.ChunkedEncodingError('truncated')) as req:
+            with self.assertRaisesRegex(RuntimeError,'checkpoints retained'):
+                engine.github_http('GET',engine.GITHUB_API+'/repos/owner/open-reader/git/blobs/test','token')
+            self.assertEqual(req.call_count,3)
+    def test_no_write_replay_on_truncated_response(self):
+        for method in ('POST','PUT','PATCH','DELETE'):
+            with self.subTest(method=method),patch.object(engine.requests,'request',side_effect=requests.exceptions.ChunkedEncodingError('truncated')) as req:
+                with self.assertRaises(requests.exceptions.ChunkedEncodingError):
+                    engine.github_http(method,engine.GITHUB_API+'/repos/owner/repo','token')
+                req.assert_called_once()
+
 if __name__=='__main__':unittest.main()
+
+

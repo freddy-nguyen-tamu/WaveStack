@@ -1,3 +1,4 @@
+
 /* Reusable catalogue landing, not loaded by the image-only chapter reader. */
 (() => {
  'use strict';
@@ -12,6 +13,36 @@
  try{const v=JSON.parse(localStorage.getItem(storageKey)||'{}');if(v&&typeof v==='object')saved=v}catch{}
  let chapters=[];
  let navigationTimer=0;
+ // The cover is separate metadata, never a chapter image or manifest rewrite.
+ const artworkUrl='/api/comic-artwork/'+encodeURIComponent(slug);
+ const artwork=$('#comic-artwork'), editor=$('#artwork-dialog'), preview=$('#artwork-preview');
+ const save=$('#artwork-save'), remove=$('#artwork-remove'), file=$('#artwork-file'), status=$('#artwork-status');
+ let currentCover=false, selected=null, objectUrl=null, busy=false, revision=Date.now(), selection=0;
+ function setPreview(url){preview.hidden=!url;$('#artwork-preview-empty').hidden=!!url;if(url)preview.src=url;else preview.removeAttribute('src')}
+ function showCover(){artwork.hidden=true;artwork.src=artworkUrl+'?v='+revision;}
+ artwork.onload=()=>{currentCover=true;artwork.hidden=false;if(!busy)remove.disabled=false};
+ artwork.onerror=()=>{currentCover=false;artwork.hidden=true;remove.disabled=true};
+ function clearSelection(){selection++;selected=null;file.value='';if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=null;save.disabled=true;}
+ function setBusy(on){busy=on;file.disabled=on;save.disabled=on||!selected;remove.disabled=on||!currentCover;$('#artwork-cancel').disabled=on;}
+ $('#edit-artwork').onclick=()=>{clearSelection();status.textContent='';setPreview(currentCover?artwork.src:null);remove.disabled=!currentCover;editor.showModal()};
+ editor.addEventListener('cancel',e=>{if(busy)e.preventDefault()});
+ editor.addEventListener('close',()=>{clearSelection();setPreview(null)});
+ async function encodeCover(input){
+   if(!input.type.startsWith('image/')||input.type==='image/svg+xml'||input.size>32*1024*1024)throw Error('Choose a raster image under 32 MiB.');
+   const bitmap=await createImageBitmap(input);try{
+     if(!bitmap.width||!bitmap.height)throw Error('Invalid image.');
+     const scale=Math.min(1,600/bitmap.width,900/bitmap.height), canvas=document.createElement('canvas');
+     canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+     const context=canvas.getContext('2d');context.fillStyle='#fff';context.fillRect(0,0,canvas.width,canvas.height);context.drawImage(bitmap,0,0,canvas.width,canvas.height);
+     for(const quality of [.9,.8,.65,.5]){const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',quality));if(blob?.type==='image/jpeg'&&blob.size<=500*1024)return blob;}
+     throw Error('Could not compress artwork to 500 KiB.');
+   }finally{bitmap.close()}
+ }
+ file.onchange=async()=>{const generation=++selection;selected=null;save.disabled=true;if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=null;setPreview(currentCover?artwork.src:null);const chosen=file.files?.[0];if(!chosen)return;status.textContent='Preparing artwork…';try{const blob=await encodeCover(chosen);if(generation!==selection||!editor.open)return;selected=blob;objectUrl=URL.createObjectURL(blob);setPreview(objectUrl);save.disabled=false;status.textContent='Ready to save.';}catch(e){if(generation===selection)status.textContent=e.message||'Could not open image.'}};
+ async function changeArtwork(method){if(busy||method==='PUT'&&!selected)return;setBusy(true);status.textContent=method==='PUT'?'Saving artwork…':'Removing artwork…';try{const r=await fetch(artworkUrl,{method,credentials:'same-origin',cache:'no-store',...(method==='PUT'?{headers:{'Content-Type':'image/jpeg'},body:selected}:{})});if(!r.ok){let msg='Artwork request failed (HTTP '+r.status+')';try{msg=(await r.json()).error||msg}catch{}throw Error(msg)}revision=Date.now();currentCover=false;artwork.hidden=true;showCover();editor.close();}catch(e){status.textContent=e.message||'Artwork update failed.';}finally{setBusy(false)}}
+ save.onclick=()=>changeArtwork('PUT');remove.onclick=()=>{if(currentCover&&confirm('Remove this comic’s artwork?'))changeArtwork('DELETE')};
+ showCover();
+
  function resetPageTurn(){
    clearTimeout(navigationTimer);navigationTimer=0;
    root.classList.remove('is-turning');
@@ -73,3 +104,5 @@
    render();
  }).catch(e=>{$('#chapter-list').textContent='Unable to load chapters: '+String(e.message||e)});
 })();
+
+

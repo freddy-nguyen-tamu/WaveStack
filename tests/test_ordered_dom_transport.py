@@ -1,3 +1,4 @@
+
 """New mode works with stable identities and preserves existing modes."""
 import base64, io, tempfile, unittest, zipfile, json
 from pathlib import Path
@@ -59,6 +60,18 @@ class OrderedDomTransportTests(unittest.TestCase):
             self.assertEqual(len(files),3)
             self.assertTrue((folder/'chapter-complete.zip').exists())
 
+    def test_zero_decoded_pages_get_one_quiet_grace_before_positioning(self):
+        orig=self.rpc; trace=[]; plans=[0,1]
+        def rpc(action,payload,timeout):
+            trace.append(action);r=orig(action,payload,timeout)
+            if action=='script_dom_plan':r['loaded']=plans.pop(0)
+            return r
+        self.rpc=rpc
+        with tempfile.TemporaryDirectory() as tmp, patch('reusable.browser_bridge._quiet_reader_image_wait',side_effect=lambda _:trace.append('quiet')):
+            self.acquire(Path(tmp))
+        self.assertEqual(trace[:4],['script_dom_plan','quiet','script_dom_plan','script_dom_read'])
+        self.assertEqual(trace.count('quiet'),1)
+
     def test_denial_never_falls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.fail='denied'
@@ -86,3 +99,5 @@ class OrderedDomTransportTests(unittest.TestCase):
         self.assertTrue(cs.enabled(self.adapter))
 
 if __name__=='__main__':unittest.main()
+
+

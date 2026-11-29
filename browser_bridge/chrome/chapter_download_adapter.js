@@ -1,13 +1,24 @@
-globalThis.__comicArchiverNativePlan = {digest:"5c60e2fa7c29ffde0e41c87b2b409d38067f0c9b158fe9e96f3e34b993caf9ec", plan:((() => {
- const canonical=document.querySelector('link[rel="canonical"]');
- const roots=[...document.querySelectorAll('.reading-content')];
- if(!canonical||roots.length!==1)throw Error('Missing native reader');
- const url=canonical.href;
- const images=[...roots[0].querySelectorAll('.page-break > img.wp-manga-chapter-img')];
- const ids=images.map(im=>im.id);
- if(!ids.length||ids.some(id=>!/^image-\d+$/.test(id)))throw Error('Missing native reader image IDs');
- const nums=ids.map(id=>Number(id.slice(6)));
- if(![0,1].includes(nums[0])||nums.some((n,i)=>n!==nums[0]+i)||new Set(ids).size!==ids.length)throw Error('Incomplete native reader slots');
- const items=ids.map((id,i)=>{const n=String(i+1);return {key:n,order:i+1,url:url+'#reader-page-'+n,filename:n.padStart(4,'0')+'.png',selector:'.page-break > img.wp-manga-chapter-img[id="'+id+'"]'};});
- return {url,items,total:items.length,loaded:images.filter(im=>im.complete&&im.naturalWidth>0&&im.naturalHeight>0).length};
+globalThis.__comicArchiverNativePlan = {digest:"152dd4b95525a4622c0b3adb0259ef5d9078e78e9948c5269c9e76e8d37ed2ea", plan:((() => {
+ const rules=[{"host":"manhwaread.com","prefix":"/manhwa/red-light/","root":"#imagesList","slots":".image-page[data-page]","child":" > img.reading-image","attr":"data-page","first":1,"key":"red-light"},{"host":"www.toongod.org","prefix":"/webtoon/cohabitation/","root":".reading-content","slots":".page-break > img.wp-manga-chapter-img[id]","child":"","attr":"id","first":0,"key":"cohabitation"},{"host":"mangadna.com","prefix":"/manga/can-i-help-you-ajeossi/","root":".read-content","slots":"img[alt]","child":"","attr":"alt","first":1,"key":"can-i-help-you-ajeossi"},{"host":"toonz.to","prefix":"/manga/loser-team-201/","root":"main div:has(> div[data-page-index])","slots":":scope > div[data-page-index]","child":" > img[data-dimmable]","attr":"data-page-index","first":0,"key":"loser-team-201"}];
+ const c=document.querySelector('link[rel="canonical"]');
+ if(!c)throw Error('Missing canonical chapter');
+ const url=c.href,u=new URL(url);
+ const rule=rules.find(r=>u.hostname===r.host&&u.pathname.startsWith(r.prefix));
+ if(!rule||u.origin!==location.origin)throw Error('Outside declared series');
+ const roots=[...document.querySelectorAll(rule.root)];
+ if(roots.length!==1)throw Error('Expected one reader root');
+ const nodes=[...roots[0].querySelectorAll(rule.slots)];
+ if(!nodes.length)throw Error('Native page slots absent');
+ let loaded=0;
+ const items=nodes.map((node,i)=>{
+   const n=i+rule.first,v=node.getAttribute(rule.attr)||'';
+   const good=rule.attr==='id'?v==='image-'+n:rule.attr==='alt'?v.endsWith(' Page '+n):v===String(n);
+   if(!good)throw Error('Native slot order invalid at '+(i+1));
+   const ims=rule.child?[...node.querySelectorAll(rule.child.trim().slice(1).trim())]:[node];
+   if(ims.length>1||(rule.key==='red-light'&&(ims.length!==1||ims[0].alt!=='Page '+n))||(rule.key==='loser-team-201'&&ims.length&&ims[0].alt!=='Page '+(i+1)))throw Error('Native slot identity mismatch');
+   if(ims[0]?.complete&&ims[0].naturalWidth>0&&ims[0].naturalHeight>0)loaded++;
+   const selector=rule.slots.replace(/\[(?:data-page|data-page-index|id|alt)\]$/, '['+rule.attr+'='+JSON.stringify(v)+']')+rule.child;
+   const k=String(i+1);return {key:k,order:i+1,url:url+'#reader-page-'+k,filename:k.padStart(4,'0')+'.png',selector};
+ });
+ return {url,items,total:items.length,loaded};
 })())};

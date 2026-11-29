@@ -1,3 +1,4 @@
+
 """Opt-in chapter-level browser downloads. Existing capture strategy is untouched."""
 from __future__ import annotations
 
@@ -238,9 +239,22 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
     url=chapter.url
     # Discover the whole declared native slot list BEFORE scrolling. Blob URLs
     # change across navigation; only stable page identity belongs in checkpoints.
-    plan=bridge.rpc('script_dom_plan',{'url':url,'digest':hashlib.sha256(adapter.CHAPTER_DOWNLOAD_JS.strip().encode()).hexdigest(),
-        'reader_selectors':list(adapter.READER_SELECTORS)},timeout=40)
+    payload={'url':url,'digest':hashlib.sha256(adapter.CHAPTER_DOWNLOAD_JS.strip().encode()).hexdigest(),
+        'reader_selectors':list(adapter.READER_SELECTORS)}
+    plan=bridge.rpc('script_dom_plan',payload,timeout=40)
     items=_ordered_dom_plan(plan,url,int(config['max_pages_per_chapter']))
+    if plan.get('loaded')==0:
+        # Ordered-DOM previously skipped the legacy probe's quiet grace. Give
+        # a normally loading reader the same quiet interval before positioning.
+        # No reload, scroll, network request or polling during this interval.
+        from .browser_bridge import _quiet_reader_image_wait
+        _quiet_reader_image_wait('ordered-DOM reader has no decoded pages yet')
+        if guard is not None:
+            from .source_session import classify_browser_page, wait_for_manual_source_access
+            if classify_browser_page(page) in ('challenge','login'):
+                wait_for_manual_source_access(page,url,guard,reason='reader access check during ordered-DOM preparation')
+        plan=bridge.rpc('script_dom_plan',payload,timeout=40)
+        items=_ordered_dom_plan(plan,url,int(config['max_pages_per_chapter']))
     expected=getattr(adapter,'script_download_expected',None)
     if not callable(expected) or expected(page.content(),url)!=[(x['key'],x['url']) for x in items]:
         raise RuntimeError('ORDERED_DOM: native HTML catalog differs from plan')
@@ -440,6 +454,8 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
         raise RuntimeError('SCRIPT_DOWNLOAD: invalid final manifest order')
     event('SCRIPT_DOWNLOAD_COMPLETE',chapter=chapter.chapter_id,images=len(files))
     return files,{'chapter_id':chapter.chapter_id,'label':source_title,'chapter_title':source_title,'original_url':chapter_url,'images':manifest,'total_images':len(files),'created_at':utc()}
+
+
 
 
 

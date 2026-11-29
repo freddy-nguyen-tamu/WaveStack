@@ -1,3 +1,4 @@
+
 """Account-wide, append-only library of archived comics on ONE Cloudflare Worker.
 
 No selector, site URL, chapter-title parser, or per-website hook lives here.
@@ -792,10 +793,25 @@ html body #reader-issues-widget #ri-popover { border-radius: 7px; }
   #search, .comic { transition: none; }
   .comic:hover, .comic:focus-visible { transform: none; }
 }
+/* Cover-first library, isolated to the homepage. */
+#grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,170px),1fr));gap:clamp(12px,1.5vw,22px)}
+.comic{min-height:0;padding:0;border-radius:7px;display:block;aspect-ratio:2/3;background:#232f3e;color:#fff;isolation:isolate}
+.comic::before,.comic::after{display:none}
+.comic .cover-art{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-2;display:block;opacity:0}
+.comic .cover-art[hidden]{display:none}
+.comic.has-art .cover-art{opacity:1}
+.comic .cover-shade{position:absolute;inset:0;z-index:-1;background:linear-gradient(180deg,transparent 30%,#13192152 55%,#131921f5 100%)}
+.comic .cover-label{position:absolute;inset:auto 0 0;padding:clamp(10px,1.2vw,18px);max-height:100%;overflow:auto}
+.comic b{color:#fff;margin:0 0 8px;font-size:clamp(14px,1.4vw,20px);line-height:1.22;text-shadow:0 1px 5px #000;overflow-wrap:anywhere}
+.comic small{color:#fff;margin:0;border:1px solid #ffffff55;background:#13192199;padding:4px 7px;font-size:11px}
+.comic:not(.has-art) .cover-shade{background:linear-gradient(150deg,#36495d,#232f3e 50%,#131921)}
+.comic:not(.has-art) .cover-shade::before{content:"";position:absolute;left:45%;top:27%;width:30px;height:40px;border:2px solid #febd69;border-left-width:9px;border-radius:3px;transform:skewY(-5deg);opacity:.8}
+@media(max-width:560px){#grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding-left:var(--or-gutter);padding-right:var(--or-gutter)}.comic b{font-size:clamp(13px,3.5vw,18px)}}
+@media(max-width:280px){#grid{grid-template-columns:1fr}}
 </style></head><body><h1>open-reader</h1><p class="subtitle">Your comic library</p><input id="search" type="search" placeholder="Find a comic" aria-label="Find a comic"><main id="grid" aria-live="polite"></main><script type="module">
-const grid=document.querySelector('#grid');let comics=[];
-function render(){const q=document.querySelector('#search').value.trim().toLowerCase();grid.replaceChildren();for(const comic of comics.filter(c=>(c.title+' '+c.slug).toLowerCase().includes(q))){const a=document.createElement('a');a.className='comic';a.href=comic.route;const t=document.createElement('b');t.textContent=comic.title;const meta=document.createElement('small');meta.textContent=comic.chapters+' chapters';a.append(t,meta);grid.append(a);}if(!grid.childElementCount){const p=document.createElement('p');p.className='empty';p.textContent='No matching comics';grid.append(p);}}
-document.querySelector('#search').addEventListener('input',render);fetch('/library.json',{cache:'no-cache'}).then(r=>{if(!r.ok)throw Error('Library unavailable');return r.json()}).then(x=>{comics=x.comics||[];render()}).catch(e=>{grid.textContent='Could not load the library. Please refresh.';console.error(e)});
+const grid=document.querySelector('#grid');let comics=[];let artwork=new Map();
+function render(){const q=document.querySelector('#search').value.trim().toLowerCase();grid.replaceChildren();for(const comic of comics.filter(c=>(c.title+' '+c.slug).toLowerCase().includes(q))){const a=document.createElement('a');a.className='comic';a.href=comic.route;const cover=document.createElement('img');cover.className='cover-art';cover.alt='';cover.loading='lazy';cover.decoding='async';cover.hidden=true;const revision=artwork.get(comic.slug);if(revision){cover.hidden=false;cover.onload=()=>{cover.hidden=false;a.classList.add('has-art')};cover.onerror=()=>{cover.hidden=true;a.classList.remove('has-art')};cover.src='/api/comic-artwork/'+encodeURIComponent(comic.slug)+'?v='+encodeURIComponent(revision)}const shade=document.createElement('span');shade.className='cover-shade';shade.setAttribute('aria-hidden','true');const label=document.createElement('div');label.className='cover-label';const t=document.createElement('b');t.textContent=comic.title;const meta=document.createElement('small');meta.textContent=comic.chapters+' chapters';label.append(t,meta);a.append(cover,shade,label);grid.append(a);}if(!grid.childElementCount){const p=document.createElement('p');p.className='empty';p.textContent='No matching comics';grid.append(p);}}
+document.querySelector('#search').addEventListener('input',render);function refreshArtwork(){fetch('/api/comic-artwork',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(x=>{if(x&&Array.isArray(x.covers)){artwork=new Map(x.covers.map(c=>[c.slug,c.revision]));if(comics.length)render()}}).catch(()=>{})}refreshArtwork();window.addEventListener('pageshow',e=>{if(e.persisted)refreshArtwork()});fetch('/library.json',{cache:'no-cache'}).then(r=>{if(!r.ok)throw Error('Library unavailable');return r.json()}).then(x=>{comics=x.comics||[];render()}).catch(e=>{grid.textContent='Could not load the library. Please refresh.';console.error(e)});
 </script></body></html>'''
 
 
@@ -1980,5 +1996,7 @@ def publish(engine, db, *, dry_run=False):
         print(f'OPEN-READER URL: {url}', flush=True)
         print(f'COMPLETED: {len(registry["comics"])} comics are verified in one Worker.', flush=True)
         return url
+
+
 
 

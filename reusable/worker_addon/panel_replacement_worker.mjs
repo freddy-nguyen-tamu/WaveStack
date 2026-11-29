@@ -1,3 +1,4 @@
+
 import { fableRoute } from './fable_worker.mjs';
 import { manualRoute } from './manual_import_worker.mjs';
 import { arcadeRoute } from './arcade_worker.mjs';
@@ -98,7 +99,7 @@ const sameOriginPost = req => {
   const o=req.headers.get('Origin');
   return o && o===originOf(req);
 };
-async function boundedBody(req) {
+async function boundedBody(req, maxBytes=MAX_BYTES) {
   if(!req.body)return null;
   const reader=req.body.getReader(), parts=[];
   let size=0;
@@ -107,7 +108,7 @@ async function boundedBody(req) {
       const {value,done}=await reader.read();
       if(done)break;
       size+=value.byteLength;
-      if(size>MAX_BYTES) { await reader.cancel('Image exceeds 12 MiB'); return null; }
+      if(size>maxBytes) { await reader.cancel('Image exceeds size limit'); return null; }
       parts.push(value);
     }
   } finally { try{reader.releaseLock()}catch{} }
@@ -675,6 +676,54 @@ async function registryResponse(req,env){
   return new Response(stream,{headers});
 }
 
+// Cover metadata is stored in its own table in the existing D1 binding.
+// No chapter assets, registry records, or GitHub repositories are changed.
+const COVER_BYTES=500*1024, coverReady=new WeakMap();
+async function coverDb(db){
+  if(!coverReady.has(db))coverReady.set(db,db.exec('CREATE TABLE IF NOT EXISTS comic_artwork_v1 (slug TEXT PRIMARY KEY, jpeg TEXT NOT NULL, revision TEXT NOT NULL);').catch(e=>{coverReady.delete(db);throw e}));
+  await coverReady.get(db);return db;
+}
+function jpegCoverDimensions(b){
+  if(b.length<16||b[0]!==255||b[1]!==216||b[b.length-2]!==255||b[b.length-1]!==217)return null;
+  let i=2;
+  while(i+3<b.length){if(b[i++]!==255)return null;while(b[i]===255)i++;const m=b[i++];if(m===218||m===217)return null;if(m===1||m>=208&&m<=215)continue;const n=(b[i]<<8)|b[i+1];if(n<2||i+n>b.length)return null;
+    if([192,193,194].includes(m)){if(n<8)return null;const height=(b[i+3]<<8)|b[i+4],width=(b[i+5]<<8)|b[i+6];return width&&height?{width,height}:null;}i+=n;
+  }return null;
+}
+function coverBase64(bytes){let result='';for(let i=0;i<bytes.length;i+=8192)result+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(result)}
+async function coverKnown(req,env,slug){
+  if(/^import-[a-f0-9]{32}$/.test(slug)){
+    const row=await env.JOURNEY_DB.prepare("SELECT status FROM manual_comics_v1 WHERE slug=?").bind(slug).first();return row?.status==='published';
+  }
+  const r=await env.ASSETS.fetch(new Request(new URL('/library.json',req.url)));if(!r.ok)throw Error('Published library unavailable');const lib=await r.json();return Array.isArray(lib.comics)&&lib.comics.some(c=>c.slug===slug);
+}
+async function comicArtworkRoute(req,env){
+  const path=new URL(req.url).pathname;if(path!=='/api/comic-artwork'&&!path.startsWith('/api/comic-artwork/'))return null;
+  const match=path.match(/^\/api\/comic-artwork\/([a-z0-9-]{1,160})$/),list=path==='/api/comic-artwork',method=req.method;
+  if(!list&&!match)return error('Invalid comic identity',404);
+  if(list&&method!=='GET'||!list&&!['GET','HEAD','PUT','DELETE'].includes(method))return error('Method not allowed',405);
+  if(['PUT','DELETE'].includes(method)&&!sameOriginPost(req))return error('Same-origin required',403);
+  if(!env.JOURNEY_DB)return error('Artwork storage requires the existing Your Journey D1 binding.',503);
+  try{
+    const db=await coverDb(env.JOURNEY_DB);
+    if(list){const r=await db.prepare('SELECT slug,revision FROM comic_artwork_v1 ORDER BY slug').all();return json({covers:r.results||[]});}
+    const slug=match[1];
+    if(method==='GET'||method==='HEAD'){
+      const row=await db.prepare('SELECT jpeg,revision FROM comic_artwork_v1 WHERE slug=?').bind(slug).first();if(!row)return error('No artwork',404);
+      // Check dynamic imports at read time so deleted comics cannot expose old covers.
+      if(/^import-[a-f0-9]{32}$/.test(slug)&&!await coverKnown(req,env,slug))return error('No artwork',404);
+      const bytes=Uint8Array.from(atob(row.jpeg),c=>c.charCodeAt(0));return new Response(method==='HEAD'?null:bytes,{headers:{'Content-Type':'image/jpeg','Content-Length':String(bytes.length),'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
+    }
+    if(!await coverKnown(req,env,slug))return error('Comic is not published',404);
+    if(method==='DELETE'){await db.prepare('DELETE FROM comic_artwork_v1 WHERE slug=?').bind(slug).run();return json({ok:true});}
+    if(req.headers.get('Content-Type')!=='image/jpeg')return error('Artwork must be a JPEG',415);
+    const bytes=await boundedBody(req,COVER_BYTES);if(!bytes)return error('Artwork exceeds 500 KiB',413);
+    const dim=jpegCoverDimensions(bytes);if(!dim||dim.width>600||dim.height>900)return error('Invalid artwork or image dimensions exceed 600 × 900',400);
+    const revision=crypto.randomUUID();await db.prepare('INSERT INTO comic_artwork_v1(slug,jpeg,revision) VALUES(?,?,?) ON CONFLICT(slug) DO UPDATE SET jpeg=excluded.jpeg,revision=excluded.revision').bind(slug,coverBase64(bytes),revision).run();
+    return json({ok:true,revision});
+  }catch(e){console.error('COMIC_ARTWORK_ERROR',String(e?.message||e).slice(0,160));return error('Artwork storage unavailable; existing artwork is unchanged unless the last write completed.',503);}
+}
+
 export default {
   async fetch(req,env,ctx) {
     if(!env.ASSETS)return error('Static assets binding missing',503);
@@ -695,6 +744,8 @@ export default {
     // All public routes, including static assets and image streams, require the
     // same site session. Credentials never enter any public file or JS bundle.
     if(!await validSession(req,env))return unauthenticated(req);
+    const cover=await comicArtworkRoute(req,env);
+    if(cover)return renewIfNeeded(req,env,cover);
     if(path==='/registry.json' && (req.method==='GET'||req.method==='HEAD'))return registryResponse(req,env);
     const fable=await fableRoute(req,env,{gh,githubFile,privateArchive:async e=>{
       if(!githubConfigured(e)||!/^[A-Za-z0-9-]{1,39}$/.test(String(e.GITHUB_OWNER||'')))return false;
@@ -734,5 +785,7 @@ export default {
   },
   async scheduled(event,env,_ctx){try{const out=await archiveJourneyEvents(env,journeyArchiveRemote,event?.scheduledTime??Date.now());console.log("JOURNEY_ARCHIVE",out.archived,out.reason);}catch(e){const detail=String(e?.message||e);const safe=/^(?:Journey (?:history|archive)|GitHub App installation rejected credential:)/.test(detail)?detail.slice(0,180):"database or network error";console.error("JOURNEY_ARCHIVE_PAUSED",safe);throw Error("Journey archive paused; unverified events remain in D1");}}
 };
+
+
 
 

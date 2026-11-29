@@ -1,4 +1,5 @@
 
+
 #!/usr/bin/env python3
 """Authorized comic archive -> isolated GitHub Git repositories -> Cloudflare Pages.
 
@@ -1101,7 +1102,14 @@ def _github_read_with_retry(request, *args, **kwargs):
             response = request(*args, **kwargs)
         except requests.exceptions.SSLError:
             raise
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ContentDecodingError) as exc:
+            # requests consumes non-streaming response bodies inside request().
+            # Truncated HTTP chunks and failed content decoding are transport
+            # failures too, but neither exception subclasses ConnectionError.
+            # This helper is only used for reads: discard the incomplete body
+            # and retry the same request, never replay an uncertain write.
             if attempt == 2:
                 raise RuntimeError('GitHub read unavailable after 3 attempts; existing checkpoints retained. Retry the normal run later.') from exc
             reason = type(exc).__name__
@@ -4018,4 +4026,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 
