@@ -1,4 +1,5 @@
 
+
 """Opt-in chapter-level browser downloads. Existing capture strategy is untouched."""
 from __future__ import annotations
 
@@ -235,7 +236,7 @@ def _ordered_dom_zip(directory, files, manifest):
     return target
 
 
-def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=None):
+def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=None,prior_server=None,reloads=0):
     url=chapter.url
     # Discover the whole declared native slot list BEFORE scrolling. Blob URLs
     # change across navigation; only stable page identity belongs in checkpoints.
@@ -269,6 +270,9 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
             saved[x['key']]=r
             event('IMAGE_REUSED_FROM_CHECKPOINT',chapter=chapter.chapter_id,image=x['order'],total=len(items),bytes=r[1]['bytes'])
     event('SCRIPT_DOWNLOAD_PLAN',chapter=chapter.chapter_id,total=len(items),reused=len(saved),missing=len(items)-len(saved),loaded=plan.get('loaded'),transport='ordered-dom')
+    # Share the existing legacy classifier and deferral exception; no adapter
+    # may invent missing panels from an ordinary timeout or capture failure.
+    server_failures={}; retry_server={}; unresolved={}
     for x in items:
         if x['key'] in saved: continue
         deadline=time.monotonic()+60; next_position=0.0; last_reason=None
@@ -305,9 +309,52 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
             if reason!=last_reason:
                 event('ORDERED_DOM_PAGE_PENDING',chapter=chapter.chapter_id,image=x['order'],total=len(items),reason=reason)
                 last_reason=reason
+            # A completed, document-bound HTTP response is stronger than a
+            # spinner or timeout. Reuse the existing provider-independent policy.
+            evidence=r.get('serverEvidence')
+            if isinstance(evidence,dict):
+                from .engine import classify_source_image_server_error
+                image_url=evidence.get('url'); net=evidence.get('network') or {}; status=net.get('status')
+                prior=(prior_server or {}).get(x['key'],{})
+                previous=prior.get('status') if prior.get('url')==image_url and not net.get('fromDiskCache') else None
+                classification=classify_source_image_server_error(image_url,evidence,prior_status=previous) if isinstance(image_url,str) and image_url.startswith('https://') else None
+                if classification:
+                    server_failures[x['key']]=classification
+                    _atomic_write(directory/'confirmed_server_failures.json',{'chapter_id':chapter.chapter_id,'chapter_url':url,'recorded_at':utc(),'failures':server_failures})
+                    event('SOURCE_IMAGE_SERVER_FAILURE_TOLERATED',image_key=x['key'],status=classification['status'],reason=classification['reason'],chapter_will_remain_unpublished=True,continue_later_images=True)
+                    break
+                if reloads<2 and prior.get('status') is None and type(status) is int and 500<=status<=599 and not net.get('fromDiskCache') and classify_source_image_server_error(image_url,evidence,prior_status=status):
+                    retry_server[x['key']]={'url':image_url,'status':status}
+                    break
             if time.monotonic()>deadline:
-                raise RuntimeError('ORDERED_DOM: page '+x['key']+' did not become ready: '+reason+'; checkpoints retained')
+                broken=r.get('brokenImage')
+                # Late debugger attachment may have missed an already broken
+                # image's first response. One normal guarded reload can recover
+                # evidence. An unobserved timeout is NEVER a server failure.
+                if reloads==0 and isinstance(broken,dict) and isinstance(broken.get('url'),str) and broken['url'].startswith('https://'):
+                    retry_server[x['key']]={'url':broken['url'],'status':None}
+                    break
+                unresolved[x['key']]=reason
+                event('ORDERED_DOM_UNCONFIRMED_IMAGE',chapter=chapter.chapter_id,image=x['order'],reason=reason,continue_later_images=True)
+                break
             time.sleep(.5)
+    if retry_server:
+        # All reachable later slots were checkpointed first. Reload normally
+        # once, respecting the source guard, then revalidate the entire plan.
+        event('SOURCE_IMAGE_FINAL_CHAPTER_RELOAD',chapter=chapter.chapter_id,verified_before=len(saved),strategy='bounded-guarded-reload',attempt=reloads+1)
+        if guard is not None:
+            from .source_session import visit_source_page
+            visit_source_page(page,url,guard)
+        else:page.goto(url,wait_until='domcontentloaded',timeout=50000)
+        after=getattr(adapter,'after_chapter_visit',None)
+        if callable(after):after(page,url)
+        return _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=guard,prior_server=retry_server,reloads=reloads+1)
+    if unresolved:
+        raise RuntimeError('ORDERED_DOM: unconfirmed image failures '+','.join(unresolved)+'; later images checkpointed; no server failure inferred: '+next(iter(unresolved.values())))
+    if server_failures:
+        from .engine import SourceImageServerUnavailable
+        event('CHAPTER_SERVER_IMAGES_DEFERRED',chapter=chapter.chapter_id,confirmed_missing=list(server_failures),verified_images=len(saved),expected=len(items),no_incomplete_publication=True)
+        raise SourceImageServerUnavailable(chapter.chapter_id,server_failures)
     files=[saved[x['key']][0] for x in items]; manifest=[saved[x['key']][1] for x in items]
     archive=_ordered_dom_zip(directory,files,manifest)
     event('CHAPTER_ZIP_VERIFIED',chapter=chapter.chapter_id,images=len(files),bytes=archive.stat().st_size)
@@ -454,6 +501,7 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
         raise RuntimeError('SCRIPT_DOWNLOAD: invalid final manifest order')
     event('SCRIPT_DOWNLOAD_COMPLETE',chapter=chapter.chapter_id,images=len(files))
     return files,{'chapter_id':chapter.chapter_id,'label':source_title,'chapter_title':source_title,'original_url':chapter_url,'images':manifest,'total_images':len(files),'created_at':utc()}
+
 
 
 

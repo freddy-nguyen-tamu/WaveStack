@@ -1,4 +1,5 @@
 
+
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),crypto=require('node:crypto');
 const src=fs.readFileSync(path.join(__dirname,'../reusable/browser_bridge_extension/background.js'),'utf8');
@@ -12,7 +13,7 @@ const document={querySelector:()=>({href:canon}),querySelectorAll:()=>{if(lookup
 let networkEvent,resourceMode='none',resourceCalls=[],resourceURL='https://rotating.example.net/image.png';
 const chrome={debugger:{attach(t,v,cb){cb();},onEvent:{addListener(fn){networkEvent=fn;}},sendCommand(t,method,params,cb){resourceCalls.push({method,params});if(method==='Page.getResourceTree')cb({frameTree:{frame:{id:'top',loaderId:'doc'},resources:resourceMode==='tree'?[{type:'Image',url:resourceURL}]:[],childFrames:resourceMode==='child'?[{frame:{id:'other',loaderId:'childdoc'},resources:[{type:'Image',url:resourceURL}]}]:[]}});else if(method==='Page.getResourceContent')cb({base64Encoded:true,content:'iVBORw=='});else if(method==='Network.getResponseBody')cb({base64Encoded:true,body:'iVBORw=='});else cb({});}},runtime:{id:'test',lastError:null,getManifest:()=>({host_permissions:['https://reader.example.test/*','https://images.example.test/*'],content_scripts:[{matches:['https://reader.example.test/*']}]}),onStartup:{addListener(){}},onInstalled:{addListener(){}},onMessage:{addListener(){}}},tabs:{get(_id,cb){cb(tab);}},storage:{local:{get(k,cb){cb({});},set(d,cb){cb();}}},alarms:{create(){},onAlarm:{addListener(){}}},scripting:{executeScript:async ({files,func,args})=>{if(files){box.__comicArchiverNativePlan={digest,plan:{url,items,total:1,loaded:1}};return [{}];}if(args?.[4]===missingPhase){missingPhase=null;return [{}];}return [{result:await func(...(args||[]))}];}}};
 const box={chrome,URL,Map,Set,Promise,Date,JSON,Number,Math,Error,String,console,setTimeout,clearTimeout,Uint8Array,Blob,AbortSignal,crypto,document,location:{origin:'https://reader.example.test',href:url},getComputedStyle:e=>({display:'block',visibility:'visible',opacity:e.hidden?'0':'1'}),fetch:async()=>{fetchCount++;if(blobExpired)throw Error('revoked');return {ok:true,blob:async()=>imageBlob};},createImageBitmap:async()=>({width:10,height:20,close(){}}),btoa:s=>Buffer.from(s,'binary').toString('base64')};
-vm.createContext(box);vm.runInContext(src.replace('setTimeout(()=>autoConnect(),200);','// unit test')+`\nstate={tabId:7};globalThis.exec=execute;globalThis.capture=(url,b64,loader='doc')=>capturedImages.set(url,{base64:b64,size:4,provenance:{epoch:imageMemoryEpoch,frameId:'top',loaderId:loader}});globalThis.deny=url=>imageNetworkStatus.set(url,{status:403});globalThis.clearStatus=()=>imageNetworkStatus.clear();`,box);
+vm.createContext(box);vm.runInContext(src.replace('setTimeout(()=>autoConnect(),200);','// unit test')+`\nstate={tabId:7};globalThis.exec=execute;globalThis.capture=(url,b64,loader='doc')=>capturedImages.set(url,{base64:b64,size:4,provenance:{epoch:imageMemoryEpoch,frameId:'top',loaderId:loader}});globalThis.deny=url=>imageNetworkStatus.set(url,{status:403});globalThis.clearStatus=()=>imageNetworkStatus.clear();globalThis.clearPlan=()=>{orderedDomPlan=null;scopedResourceDocument=null;};`,box);
 (async()=>{const exec=(action,payload)=>box.exec({action,payload});assert.equal((await exec('script_capabilities',{})).orderedDom,true);
 await exec('script_dom_plan',{url,digest,reader_selectors:['.reader']});const payload={url,token,item:items[0],position:true};
 let r=await exec('script_dom_read',payload);assert.equal(r.via,'reader-blob-original');assert.equal(fetchCount,1);assert.equal(canvasCount,0);assert.equal(scrolls,1);assert.equal(tab.url,url+'2/');
@@ -32,6 +33,18 @@ const observed=(id,frameId,loaderId,status=200,tabId=7)=>{event('Network.respons
 observed('unrelated-tab','top','doc',200,8);observed('other-frame','other','childdoc');observed('stale-document','top','old');assert.ok(!resourceCalls.some(c=>c.method==='Network.getResponseBody'));r=await exec('script_dom_read',payload);assert.equal(r.via,'reader-decoded-png');assert.ok(!resourceCalls.some(c=>c.method==='Network.getResponseBody'));
 resourceCalls=[];observed('current-image','top','doc');assert.ok(!resourceCalls.some(c=>c.method==='Network.getResponseBody'));r=await exec('script_dom_read',payload);assert.equal(r.via,'reader-https-original');assert.ok(resourceCalls.some(c=>c.method==='Network.getResponseBody'&&c.params.requestId==='current-image'));assert.equal(fetchCount,before);
 resourceCalls=[];observed('denied-image','top','doc',403);r=await exec('script_dom_read',payload);assert.equal(r.state,'denied');assert.match(r.reason,/HTTP 403/);assert.ok(!resourceCalls.some(c=>c.method==='Network.getResponseBody'));assert.equal(fetchCount,before);
+// Only a broken exact IMG with a completed current-loader HTTP response can
+// carry evidence. A stale loader or undecoded lazy image cannot authorize a gap.
+const beforeBroken={w:im.naturalWidth,h:im.naturalHeight,src:im.currentSrc};
+im.naturalWidth=im.naturalHeight=0;im.complete=true;im.currentSrc=resourceURL;
+box.clearPlan();observed('early-missing','top','doc',410);await exec('script_dom_plan',{url,digest,reader_selectors:['.reader']});r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence.network.status,410);
+observed('missing-current','top','doc',404);r=await exec('script_dom_read',payload);assert.equal(r.state,'pending');assert.equal(r.serverEvidence.network.status,404);assert.equal(r.serverEvidence.url,resourceURL);assert.equal(r.base64,undefined);
+im.complete=false;r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence.network.status,404);
+event('Network.requestWillBeSent',{type:'Image',request:{url:resourceURL},requestId:'fresh-retry',frameId:'top',loaderId:'doc'});r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence,undefined);
+event('Network.responseReceived',{type:'Image',response:{url:resourceURL,status:404},requestId:'fresh-retry',frameId:'top',loaderId:'doc'});r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence,undefined);
+event('Network.loadingFinished',{requestId:'fresh-retry'});r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence.network.status,404);
+im.complete=true;observed('missing-limit','top','doc',429);r=await exec('script_dom_read',payload);assert.equal(r.state,'denied');assert.equal(r.status,429);
+im.naturalWidth=beforeBroken.w;im.naturalHeight=beforeBroken.h;im.currentSrc=beforeBroken.src;
 im.currentSrc='blob:https://elsewhere.example.test/a';r=await exec('script_dom_read',payload);assert.equal(r.state,'denied');
 im.currentSrc='blob:https://reader.example.test/replaced';im.complete=false;r=await exec('script_dom_read',payload);assert.equal(r.state,'pending');im.complete=true;
 // Chrome can omit InjectionResult.result for a page-side exception or
@@ -100,6 +113,7 @@ document.querySelectorAll=originalQuery;
 
 canon='https://reader.example.test/chapter/2/';await assert.rejects(exec('script_dom_read',payload),/document replaced/);
 console.log('PASS original blob, revoked blob PNG, tainted canvas, loaded HTTPS, denial, host scope, pending load, route changes, wrong slot and document');})().catch(e=>{console.error(e);process.exitCode=1});
+
 
 
 

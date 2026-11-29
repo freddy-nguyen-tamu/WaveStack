@@ -22,7 +22,7 @@ class ArchiveSupervisorTests(unittest.TestCase):
     def test_unknown_and_known_failures_restart(self):
         seen, delays = self.run_codes([1, 75, 9, -11, 1, 1, 0])
         self.assertEqual(len(seen), 7)
-        self.assertEqual(delays, [5,10,20,40,60,60])
+        self.assertEqual(delays, [2,2,2,2,2,2])
         for cmd in seen[1:]:
             self.assertIn('--skip-initial-github-check', cmd)
             self.assertIn('--shutdown-on-complete', cmd)
@@ -45,13 +45,19 @@ class ArchiveSupervisorTests(unittest.TestCase):
     def test_usage_and_source_pause_also_restart(self):
         seen, delays = self.run_codes([2, 76, 2, 76, 0])
         self.assertEqual(len(seen), 5)
-        self.assertEqual(delays, [5, 300, 20, 300])
+        self.assertEqual(delays, [2, 300, 2, 300])
 
     def test_all_nonzero_exit_codes_except_interrupt_restart(self):
-        codes = [i for i in range(1, 256) if i not in run._RETRY_INTERRUPT_CODES]
+        codes = [i for i in range(1, 256) if i not in run._RETRY_INTERRUPT_CODES and i != run._RETRY_RESET_BLOCKED_CODE]
         seen, delays = self.run_codes([*codes, 0])
         self.assertEqual(len(seen), len(codes) + 1)
         self.assertEqual(len(delays), len(codes))
+
+    def test_confirmed_gap_exit_is_not_retried_in_queue(self):
+        seen=[]
+        with contextlib.redirect_stdout(io.StringIO()),self.assertRaises(SystemExit) as cm:
+            run._run_archive_retry_loop(['--resume','--require-complete'],call=lambda *a,**k:77,sleep=seen.append)
+        self.assertEqual(cm.exception.code,77);self.assertEqual(seen,[])
 
     def test_ctrl_c_during_wait(self):
         def stop(_): raise KeyboardInterrupt
@@ -68,7 +74,7 @@ class ArchiveSupervisorTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             run._run_archive_retry_loop(['--resume'], call=call, sleep=delays.append)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(delays, [5])
+        self.assertEqual(delays, [2])
 
     def test_real_child_process_unhandled_exception_restarts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,7 +94,7 @@ assert '--authorized' in sys.argv
             with patch.object(run, 'ROOT', root), contextlib.redirect_stdout(io.StringIO()):
                 run._run_archive_retry_loop(['--resume','--authorized'], sleep=delays.append)
             self.assertEqual((root/'attempts').read_text(), '4')
-            self.assertEqual(delays, [5,10,300])
+            self.assertEqual(delays, [2,2,300])
 
     def test_real_launcher_without_optional_exception_class(self):
         import os
@@ -129,7 +135,7 @@ def main():
             self.assertEqual([r.returncode for r in outputs], [1, 0])
             self.assertIn('ordinary resource failure', outputs[0].stderr)
             self.assertNotIn('ImportError', outputs[0].stderr)
-            self.assertEqual(delays, [5])
+            self.assertEqual(delays, [2])
 
     def test_maintenance_excluded(self):
         self.assertTrue(run._archive_retry_enabled(['--resume'], 'comic'))

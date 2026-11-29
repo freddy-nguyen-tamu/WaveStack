@@ -1,3 +1,4 @@
+
 """Stage the independent authenticated Fable route without modifying comic state."""
 from pathlib import Path
 import json, re, shutil, hashlib
@@ -18,7 +19,7 @@ def stage_assets(root,stage):
     if 'href="/fable/"' in html:return
     bars=list(re.finditer(r'<p\b[^>]*class=["\']subtitle["\'][^>]*>.*?</p>',html,re.S))
     if len(bars)!=1:raise RuntimeError('Cannot locate unique Open Reader navigation for Fable')
-    bar=bars[0];links=list(re.finditer(r'<a\b[^>]*href=["\']/(?:arcade/[^/]+/|add-comic/)["\'][^>]*>.*?</a>',bar.group(),re.S))
+    bar=bars[0];links=list(re.finditer(r'<a\b[^>]*href=["\']/(?:arcade/[^/]+/|games/|add-comic/)["\'][^>]*>.*?</a>',bar.group(),re.S))
     if not links:raise RuntimeError('Cannot locate Add Comic/Arcade navigation for Fable')
     pos=bar.start()+links[-1].end();link=' <a class="arcade-home-link" href="/fable/" style="margin-right:14px;color:#f5d99f;font-weight:650;text-decoration:underline;white-space:nowrap">Fable</a>'
     home.write_text(html[:pos]+link+html[pos:],encoding='utf-8')
@@ -33,3 +34,4 @@ def bind_database(root,cfg):
     for k,v in data.get('settings',{}).items():
         if k not in {'FABLE_CHAT_PROVIDER','FABLE_GROQ_MODEL','FABLE_OPENROUTER_MODEL','FABLE_FISH_MODEL'} or not isinstance(v,str):raise RuntimeError('Invalid Fable nonsecret configuration')
         cfg.setdefault('vars',{})[k]=v
+

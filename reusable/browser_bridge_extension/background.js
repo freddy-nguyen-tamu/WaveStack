@@ -1,4 +1,5 @@
 
+
 /* One selected real browser tab + authenticated loopback Python. No automation stealth. */
 let state = null;
 let polling = false;
@@ -283,6 +284,13 @@ async function attachSelectedTab() {
 // Permissions are still generated EXCLUSIVELY from the active site adapter.
 const permittedWebRequestUrls=(chrome.runtime.getManifest().host_permissions || [])
   .filter(p=>p.startsWith('https://') && p.endsWith('/*'));
+if (permittedWebRequestUrls.length && chrome.webRequest?.onBeforeRequest?.addListener) {
+  chrome.webRequest.onBeforeRequest.addListener(details=>{
+    if(!state||details.tabId!==state.tabId||details.type!=='image'||!imagePermission(details.url))return;
+    const key=normalizeResourceUrl(details.url),previous=imageWebRequestStatus.get(key);
+    if(previous?.documentId===details.documentId)imageWebRequestStatus.delete(key);
+  },{urls:permittedWebRequestUrls,types:['image']});
+}
 if (permittedWebRequestUrls.length && chrome.webRequest?.onCompleted?.addListener) {
   chrome.webRequest.onCompleted.addListener(details=>{
     if(!state || details.tabId!==state.tabId || details.type!=='image' ||
@@ -292,7 +300,7 @@ if (permittedWebRequestUrls.length && chrome.webRequest?.onCompleted?.addListene
     if(status<100 || status>599)return;
     imageWebRequestStatus.set(url,{
       status,source:'chrome.webRequest',fromCache:!!details.fromCache,
-      observedInManagedTab:true,failed:false
+      observedInManagedTab:true,failed:false,documentId:details.documentId||null,frameId:details.frameId,epoch:imageMemoryEpoch
     });
     if(imageWebRequestStatus.size>400)
       imageWebRequestStatus.delete(imageWebRequestStatus.keys().next().value);
@@ -317,15 +325,31 @@ if (chrome.debugger?.onEvent?.addListener) {
       }
       return;
     }
-    // Record only metadata for unknown HTTPS image hosts during an opted-in
-    // reader session. No host grants, fetches or byte capture are added here.
-    if (method==='Network.responseReceived' && params.type==='Image' &&
-        scopedResourceDocument?.tabId===source.tabId && safeReaderHttps(params.response?.url)) {
-      const url=normalizeResourceUrl(params.response.url);
-      const key=JSON.stringify([url,params.frameId||'',params.loaderId||'']);
-      scopedImageResponses.set(key,{id:params.requestId,status:Number(params.response.status)||0,finished:false});
+    // Observe normal managed-tab image responses even before the plan is built.
+    // Only current top-frame/loader or exact document-ID evidence can be read.
+    // An in-flight retry supersedes an earlier completed failure for its URL.
+    if(method==='Network.requestWillBeSent'&&params.type==='Image'&&safeReaderHttps(params.request?.url)) {
+      const key=JSON.stringify([normalizeResourceUrl(params.request.url),params.frameId||'',params.loaderId||'']);
+      scopedImageResponses.set(key,{id:params.requestId,status:0,finished:false});
       scopedImageRequestKeys.set(params.requestId,key);
       for(const m of [scopedImageResponses,scopedImageRequestKeys]) if(m.size>2000)m.delete(m.keys().next().value);
+    }
+    if (method==='Network.responseReceived' && params.type==='Image' &&
+        safeReaderHttps(params.response?.url)) {
+      const url=normalizeResourceUrl(params.response.url);
+      const key=JSON.stringify([url,params.frameId||'',params.loaderId||'']);
+      const latest=scopedImageResponses.get(key);
+      // Do not let a late response replace the newer request, but never
+      // skip the independent legacy response observer below.
+      if(!latest||latest.id===params.requestId||(!scopedImageRequestKeys.has(params.requestId)&&latest.status!==0)) {
+        scopedImageResponses.set(key,{id:params.requestId,status:Number(params.response.status)||0,finished:false,
+          fromServiceWorker:!!params.response.fromServiceWorker,fromDiskCache:!!params.response.fromDiskCache||!!(latest?.id===params.requestId&&latest.fromDiskCache)});
+        scopedImageRequestKeys.set(params.requestId,key);
+        for(const m of [scopedImageResponses,scopedImageRequestKeys]) if(m.size>2000)m.delete(m.keys().next().value);
+      }
+    } else if(method==='Network.requestServedFromCache') {
+      const key=scopedImageRequestKeys.get(params.requestId),observed=scopedImageResponses.get(key);
+      if(observed?.id===params.requestId)observed.fromDiskCache=true;
     } else if(method==='Network.loadingFinished'||method==='Network.loadingFailed') {
       const key=scopedImageRequestKeys.get(params.requestId), observed=scopedImageResponses.get(key);
       if(observed?.id===params.requestId) {
@@ -943,7 +967,7 @@ async function orderedDomCommand(action,payload,tab) {
       seen.add(x.selector);
     }
     await checkDocument(nonce);
-    orderedDomPlan={tabId,expected,nonce,items:plan.items,roots:payload.reader_selectors,token:null};
+    orderedDomPlan={tabId,expected,nonce,documentId:r?.[0]?.documentId||null,items:plan.items,roots:payload.reader_selectors,token:null};
     scopedResourceDocument={tabId,expected,mode:"ordered-dom"};
     return plan;
   }
@@ -1058,7 +1082,17 @@ async function orderedDomCommand(action,payload,tab) {
     }
     phase='layout';
     const visible=entries.filter(v=>v.visible), ready=visible.filter(v=>v.ready);
-    if(!ready.length) return {state:'pending',reason:'Native slot not decoded '+slotDetails()};
+    if(!ready.length) {
+      // A server error requires an exact, unique, broken native IMG, not a
+      // missing wrapper, an unloaded lazy image, a hidden clone, or a timeout.
+      const v=entries.length===1?entries[0]:null;
+      let brokenSrc=null;
+      if(v&&v.valid&&v.visible&&!v.width&&!v.height) {
+        const raw=v.e.currentSrc||v.e.getAttribute?.('src');
+        if(raw) {try {const u=new URL(raw,location.href);if(u.protocol==='https:'&&!u.username&&!u.password&&!u.port)brokenSrc=u.href;}catch{}}
+      }
+      return {state:'pending',reason:'Native slot not decoded '+slotDetails(),brokenSrc,brokenComplete:!!v?.e?.complete};
+    }
     const chosen=ready[0];
     // A hidden clone cannot be the displayed page. For multiple visible
     // nodes, first require all to be decoded at identical natural dimensions.
@@ -1162,7 +1196,40 @@ async function orderedDomCommand(action,payload,tab) {
     await sleep(250);
   }
   const dom=await callInspect('inspect');
-  if(dom.state!=='loaded') return receipt(dom.state,{reason:dom.reason+(positioning?' [position='+positioning+']':'')});
+  if(dom.state!=='loaded') {
+    const extra={reason:dom.reason+(positioning?' [position='+positioning+']':'')};
+    // Metadata only, never a fresh request or a retry through another CDN.
+    // Require the same current top-frame loader and completed response.
+    if(dom.state==='pending'&&dom.brokenSrc&&safeReaderHttps(dom.brokenSrc)) {
+      const key=normalizeResourceUrl(dom.brokenSrc),epoch=imageMemoryEpoch;
+      // A browser-complete broken image whose initial request predated the
+      // observer may need one ordinary guarded chapter reload. Never probe a CDN.
+      extra.brokenImage={url:key,complete:dom.brokenComplete===true};
+      let tree=null;
+      if(inspectedReady&&inspectedTabId===tabId)try {tree=await checkedIO(cdp('Page.getResourceTree'),'ordered DOM failure provenance',8000);}catch{}
+      await checkDocument(plan.nonce);
+      const frame=tree?.frameTree?.frame;
+      const observed=frame?.id&&frame.loaderId&&epoch===imageMemoryEpoch?scopedImageResponses.get(JSON.stringify([key,frame.id,frame.loaderId])):null;
+      // A webRequest completion can predate debugger attachment. Only use it
+      // when Chrome supplies the exact same top-level document ID, never URL
+      // alone, so a previous chapter/reload cannot poison the current page.
+      const web=imageWebRequestStatus.get(key);
+      let net=null,debuggerReady=false;
+      if(observed?.finished&&!observed.failed&&!observed.fromServiceWorker) {
+        net={status:observed.status,failed:false,fromServiceWorker:false,fromDiskCache:!!observed.fromDiskCache};debuggerReady=true;
+      } else if(!observed&&plan.documentId&&web?.documentId===plan.documentId&&web.frameId===0&&web.epoch===epoch) {
+        net={status:web.status,failed:false,source:'chrome.webRequest',observedInManagedTab:true,fromDiskCache:!!web.fromCache};
+      }
+      if(net?.status>=400) {
+        const current=await callInspect('inspect');
+        if(current.state==='pending'&&current.brokenSrc===dom.brokenSrc&&epoch===imageMemoryEpoch) {
+          if([401,403,429].includes(net.status))return receipt('denied',{reason:'HTTP '+net.status,status:net.status});
+          extra.serverEvidence={url:key,debuggerReady,capturedOriginal:false,network:net,dom:{found:true,loaded:false,dimensions:[0,0]}};
+        }
+      }
+    }
+    return receipt(dom.state,extra);
+  }
   if(dom.src.startsWith('https:')) {
     const key=normalizeResourceUrl(dom.src);
     const status=imageNetworkStatus.get(key)||imageWebRequestStatus.get(key);
@@ -2206,6 +2273,7 @@ chrome.runtime.onMessage.addListener((m,_sender,respond) => {
       capture:captureDiagnostics()});
   }
 });
+
 
 
 

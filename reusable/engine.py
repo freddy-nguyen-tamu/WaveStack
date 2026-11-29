@@ -1,5 +1,3 @@
-
-
 #!/usr/bin/env python3
 """Authorized comic archive -> isolated GitHub Git repositories -> Cloudflare Pages.
 
@@ -1191,9 +1189,15 @@ def ensure_remote_repo(name, db, token):
             raise RuntimeError("Repository owner mismatch")
         if not j.get("private"):
             raise RuntimeError("Existing repository is not private; refusing to use it without explicit configuration")
-        event("GITHUB_REPOSITORY_USAGE", repo=name, provider_repo_kib=j.get("size", "UNKNOWN"))
-        return f"https://github.com/{owner}/{name}.git"
-    if r.status_code != 404:
+        if j.get('name') != name:
+            from .source_replacement import is_retired_redirect
+            if not is_retired_redirect(sys.modules[__name__], ADAPTER, owner, name, j):
+                raise RuntimeError('GitHub repository name redirects to an unexpected archive: '+name)
+            # Create a clean repository at the old name; never fetch the retired tree.
+        else:
+            event("GITHUB_REPOSITORY_USAGE", repo=name, provider_repo_kib=j.get("size", "UNKNOWN"))
+            return f"https://github.com/{owner}/{name}.git"
+    if r.status_code not in (200,404):
         raise RuntimeError(f"Repository lookup HTTP {r.status_code}, possible API quota/authorization problem")
     event("GITHUB_CREATE_REPO_REQUESTED", repo=name)
     r = github_http("POST", f"{GITHUB_API}/user/repos", token, json={"name": name, "private": True,
@@ -1204,8 +1208,12 @@ def ensure_remote_repo(name, db, token):
         webbrowser.open(f"https://github.com/new?name={name}")
         input("After creating the PRIVATE repository, press Enter to verify it: ")
         chk = github_http("GET", f"{GITHUB_API}/repos/{owner}/{name}", token)
-        if chk.status_code != 200 or not chk.json().get("private"):
+        if (chk.status_code != 200 or not chk.json().get("private") or
+                chk.json().get('name') != name or chk.json().get('owner',{}).get('login','').lower()!=owner.lower()):
             raise RuntimeError("New private GitHub repository could not be verified")
+    if r.status_code == 201 and (r.json().get('name') != name or r.json().get('private') is not True or
+            r.json().get('owner',{}).get('login','').lower()!=owner.lower()):
+        raise RuntimeError('New private GitHub repository identity mismatch')
     event("GITHUB_REPO_READY", repo=name)
     return f"https://github.com/{owner}/{name}.git"
 
@@ -1976,7 +1984,11 @@ def _archive_run_once(db, source_html: Path | None, source_url: str | None, max_
     # A new series has its own SQLite DB, but shares the preselected OS-backed
     # GCM credentials unless explicitly switched. This prevents late failures
     # after all chapter images have already been downloaded and validated.
-    credential_for_selected(db)
+    auth = credential_for_selected(db)
+    if getattr(ADAPTER, 'ARCHIVE_SOURCE_RESET', None) is not None:
+        from . import source_replacement
+        owner, token = auth
+        source_replacement.prepare(sys.modules[__name__], db, ADAPTER, owner, token, source_url)
     # First consult GitHub, without starting Firefox or contacting the source.
     if not skip_remote_reconcile:
         reconcile_github_archive(db)
@@ -3691,6 +3703,32 @@ def archive_is_complete(db):
 
 
 
+def _only_confirmed_source_gaps(db, *, allowed_published=('PUBLISHED_VERIFIED',)):
+    """Terminal *incomplete* pass, never permission to shut down or claim full archive.
+
+    Confirm the whole catalog was discovered and every outstanding chapter has
+    the existing durable source-server issue record. Unknown failures are not gaps.
+    """
+    if not _catalog_complete(db):
+        return False
+    from .reader_issue_feed import _accepted
+    rows=db.execute('SELECT chapter_id,url,status,published_url FROM chapters').fetchall()
+    if not rows or not any(row[2]=='SOURCE_SERVER_DEFERRED' for row in rows):
+        return False
+    for cid,url,state,published in rows:
+        if state in allowed_published:
+            if state=='PUBLISHED_VERIFIED' and not published:return False
+            continue
+        if state!='SOURCE_SERVER_DEFERRED':return False
+        folder=DATA/'temporary_downloads'/safe_slug(cid,45)
+        try:
+            report=json.loads((folder/'confirmed_server_failures.json').read_text(encoding='utf-8'))
+            failures=report.get('failures')
+            if str(report.get('chapter_id'))!=str(cid) or report.get('chapter_url')!=url or not isinstance(failures,dict) or not failures or not all(_accepted(v) for v in failures.values()):return False
+        except (OSError,ValueError,TypeError,AttributeError):return False
+    return True
+
+
 def all_work_completed(db, *, mode='pages', worker_url=None):
     """Strict shutdown gate for legacy readers AND the shared open-reader Worker.
 
@@ -3864,6 +3902,11 @@ def main():
         print(ADAPTER.DEFAULT_START_URL)
         return
     if args.archive_needed:
+        if getattr(ADAPTER,'ARCHIVE_SOURCE_RESET',None) is not None:
+            from .source_replacement import completed
+            if not completed(sys.modules[__name__],ADAPTER):
+                print('NEEDS_ARCHIVE: source replacement pending; no old-source recovery attempted.')
+                return
         reconcile_github_archive(db)
         print('READY' if archive_is_complete(db) else 'NEEDS_ARCHIVE')
         return
@@ -3983,6 +4026,10 @@ def main():
         if args.deploy:
             if not args.authorized:
                 raise RuntimeError("Public deployment requires explicit --authorized rights confirmation")
+            if args.require_complete and args.cloudflare_mode=='shared-worker' and _only_confirmed_source_gaps(db,allowed_published=()):
+                event('QUEUE_SOURCE_GAPS_DEFERRED',all_published=False,shutdown=False,continue_queue=True,no_complete_chapters=True)
+                print('QUEUE_SOURCE_GAPS_DEFERRED: no complete chapters; local issue reports retained. No publication or shutdown for this comic.',flush=True)
+                raise SystemExit(77)
             deployment_url = deploy_run(db, mode=args.cloudflare_mode) if (
                 args.open_reader_update_scope == 'full' or not args.skip_initial_github_check
             ) else deploy_run(db, mode=args.cloudflare_mode, update_scope=args.open_reader_update_scope)
@@ -4016,6 +4063,12 @@ def main():
             print('Shutdown suppressed: publication incomplete or current comic absent from '
                   'verified shared library; no shutdown was requested.', flush=True)
         if args.require_complete and not completed:
+            if deployment_url and args.cloudflare_mode=='shared-worker' and _only_confirmed_source_gaps(db):
+                event('QUEUE_SOURCE_GAPS_DEFERRED',all_published=False,shutdown=False,continue_queue=True)
+                print('QUEUE_SOURCE_GAPS_DEFERRED: verified available chapters; confirmed source gaps retained for repair. No shutdown.',flush=True)
+                # Explicit non-success result only for the sequential launcher.
+                # The process supervisor passes it through instead of restarting.
+                raise SystemExit(77)
             # An ordinary successful return with incomplete publication must
             # never advance a sequential archive queue. The existing supervisor
             # retries this comic from its durable checkpoint.
@@ -4026,6 +4079,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-

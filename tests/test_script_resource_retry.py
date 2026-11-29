@@ -1,3 +1,4 @@
+
 """Generic original-response readiness retry and permanent adapter contract."""
 import base64
 import io
@@ -58,11 +59,14 @@ class ScriptResourceRetryTests(unittest.TestCase):
             self.assertEqual(actions, [('script_resource_read', 2)])
             self.assertEqual(len(manifest['images']), 2)
     def test_child_propagates_all_errors_without_classification(self):
-        for error in (RuntimeError('missing reader bytes'), SourceAccessPaused('denied'), ValueError('invalid receipt')):
+        for error in (RuntimeError('missing reader bytes'), ValueError('invalid receipt')):
             with patch.object(engine, 'main', side_effect=error), patch.object(sys, 'argv', ['run.py']):
                 with self.assertRaises(type(error)) as cm:
                     run._archive_retry_child(['--resume'])
                 self.assertIs(cm.exception, error)
+        with patch.object(engine,'main',side_effect=SourceAccessPaused('denied')),patch.object(sys,'argv',['run.py']):
+            with self.assertRaises(SystemExit) as cm:run._archive_retry_child(['--resume'])
+            self.assertEqual(cm.exception.code,76)
 
     def test_retry_parent_preserves_options(self):
         calls, delays = [], []
@@ -70,7 +74,7 @@ class ScriptResourceRetryTests(unittest.TestCase):
             calls.append(cmd)
             return run._RETRY_CHILD_CODE if len(calls)==1 else 0
         run._run_archive_retry_loop(['--resume','--authorized','--shutdown-on-complete'], call=child, sleep=delays.append)
-        self.assertEqual(delays,[5])
+        self.assertEqual(delays,[2])
         self.assertIn('--skip-initial-github-check',calls[1])
         self.assertIn('--shutdown-on-complete',calls[1])
     def test_identical_permanent_contract(self):
@@ -80,3 +84,4 @@ class ScriptResourceRetryTests(unittest.TestCase):
         self.assertEqual(block(chapter_script),block(site_adapter))
         for marker in ('CHAPTER_DOWNLOAD_JS','loaded-resource','native','PERMANENT CORS WARNING','Never delete this comment block'):
             self.assertIn(marker,block(site_adapter))
+

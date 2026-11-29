@@ -1,3 +1,5 @@
+
+
 // All requests reach this module only after the existing Open Reader site gate.
 const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
 const hash=async x=>hex(new Uint8Array(await crypto.subtle.digest('SHA-256',x)));
@@ -22,7 +24,21 @@ async function cloudDisc(req,env,path){
  }catch(e){console.error('ARCADE_STATIC_DISC',e?.name);return fail('Cloudflare disc asset temporarily unavailable',503);}
 }
 export async function arcadeRoute(req,env,{githubFile}){
- const path=new URL(req.url).pathname;
+ const u=new URL(req.url),path=u.pathname;
+ // The PlayStation core can use SharedArrayBuffer only on isolated documents.
+ // Credentialless COEP supports the pinned public CDN's no-cors subresources
+ // without sending them cookies. Same-origin authenticated resources still work.
+ // Never apply these headers to the library, login, Fable, or other game routes.
+ const psxPage=/^\/arcade\/bloody-roar-2\/(?:index\.html)?$/.test(path);
+ const codec=path==='/arcade/arcade_codec.js';
+ if((codec||(psxPage&&u.searchParams.get('performance')!=='compat'))&&['GET','HEAD'].includes(req.method)){
+  const asset=await env.ASSETS.fetch(req);
+  if(!asset.ok)return asset;
+  const headers=new Headers(asset.headers);
+  headers.set('Cross-Origin-Embedder-Policy','credentialless');
+  if(psxPage){headers.set('Cross-Origin-Opener-Policy','same-origin');headers.set('Cache-Control','private,no-store');}
+  return new Response(req.method==='HEAD'?null:asset.body,{status:asset.status,headers});
+ }
  if(path.startsWith('/arcade-disc/'))return cloudDisc(req,env,path);
  if(!path.startsWith('/api/arcade/'))return null;
  try{
@@ -56,10 +72,29 @@ export async function arcadeRoute(req,env,{githubFile}){
   if(!rows.length)return new Response(null,{status:404,headers:{'Cache-Control':'private,no-store'}});
   const head=rows[0],count=Number(head.payload);
   if(head.part!==-1||!Number.isInteger(count)||count<1||count>Math.ceil(WIRE_MAX/CHUNK)||rows.length!==count+1||rows.slice(1).some((r,i)=>r.part!==i||r.revision!==head.revision))throw Error('Incomplete checkpoint');
-  return new Response(rows.slice(1).map(r=>r.payload).join(''),{headers:{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'private,no-store','ETag':'"'+head.revision+'"','X-Arcade-Saved-At':head.saved_at}});
+  return new Response(rows.slice(1).map(r=>r.payload).join(''),{headers:{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'private,no-store,no-transform','ETag':'"'+head.revision+'"','X-Arcade-Revision':head.revision,'X-Arcade-Saved-At':head.saved_at}});
  }
  if(req.method!=='PUT')return fail('Method not allowed',405);
- const match=req.headers.get('If-Match'),none=req.headers.get('If-None-Match');if(!((match&&/^"[a-f0-9]{32,64}"$/.test(match)&&!none)||(!match&&none==='*')))return fail('Save revision required',428);
+ // New clients send an application-level compare-and-swap token, not a
+ // conditional HTTP header that can be rewritten by intermediaries. Retain
+ // the old protocol for tabs opened before this deployment. Missing or
+ // malformed tokens are never interpreted as permission to overwrite.
+ const explicit=req.headers.get('X-Arcade-Base-Revision');
+ const legacyMatch=req.headers.get('If-Match'),legacyNone=req.headers.get('If-None-Match');
+ let base=null;
+ if(explicit!==null){
+  if(explicit==='none')base=null;
+  else if(/^[a-f0-9]{32,64}$/.test(explicit))base=explicit;
+  else return fail('Invalid save base revision',428);
+  if(legacyMatch!==null||legacyNone!==null)return fail('Ambiguous save revision protocol',428);
+ }else{
+  // Legacy ETags were our database tokens. Accept their exact weak form too,
+  // but never accept arbitrary transformed suffixes, wildcards or lists.
+  const m=/^(?:W\/)?"([a-f0-9]{32,64})"$/.exec(legacyMatch||'');
+  if(m&&legacyNone===null)base=m[1];
+  else if(legacyMatch===null&&legacyNone==='*')base=null;
+  else return fail('Save revision required',428);
+ }
  let wire;try{wire=new TextDecoder('utf-8',{fatal:true}).decode(await body(req,WIRE_MAX));}catch{return fail('Save too large or invalid',413);}
  // Browser encodes/compresses locally; avoid expensive base64 conversion inside the Free Worker.
  const prefix=wire.startsWith('raw:')?4:wire.startsWith('gzip:')?5:0;
@@ -67,8 +102,8 @@ export async function arcadeRoute(req,env,{githubFile}){
  if(!prefix||n<4||n%4||/[^A-Za-z0-9+/=]/.test(wire.slice(prefix))||/=/.test(wire.slice(prefix,-2))||!/[A-Za-z0-9+/](?:==|=)?$/.test(wire.slice(-3)))return fail('Invalid checkpoint encoding',400);
  const revision=crypto.randomUUID().replaceAll('-',''),updated=new Date().toISOString(),count=Math.ceil(wire.length/CHUNK);
  const stmt=(sql,...params)=>db.prepare(sql).bind(...params);
- const statements=[match?
-  stmt('UPDATE arcade_checkpoint_v1 SET revision=?,saved_at=?,payload=? WHERE object_key=? AND part=-1 AND revision=?',revision,updated,String(count),object,match.slice(1,-1)):
+ const statements=[base?
+  stmt('UPDATE arcade_checkpoint_v1 SET revision=?,saved_at=?,payload=? WHERE object_key=? AND part=-1 AND revision=?',revision,updated,String(count),object,base):
   stmt('INSERT INTO arcade_checkpoint_v1(object_key,part,revision,saved_at,payload) VALUES(?,-1,?,?,?) ON CONFLICT(object_key,part) DO NOTHING',object,revision,updated,String(count))];
  // Every dependent statement checks the winning revision. D1 batch is atomic;
  // stale writers cannot delete or replace any committed chunks.
@@ -77,6 +112,8 @@ export async function arcadeRoute(req,env,{githubFile}){
  const results=await db.batch(statements);
  if(results.some(r=>!r.success))throw Error('D1 write failed');
  if(results[0].meta.changes!==1)return fail('Another device updated this save. Local draft retained; reload to use cloud progress.',412);
- return json({ok:true,updated},200,{'ETag':'"'+revision+'"'});
+ return json({ok:true,updated},200,{'ETag':'"'+revision+'"','X-Arcade-Revision':revision,'Cache-Control':'private,no-store,no-transform'});
  }catch(e){console.error('ARCADE_ROUTE_ERROR',e?.name);return fail('Arcade service temporarily unavailable',503);}
 }
+
+

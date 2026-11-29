@@ -237,6 +237,8 @@ _PREFLIGHT_PYTHON = (
     ('test_ordered_dom_transport.py', 6),
     ('test_script_stability_audit.py', 3),
     ('test_series_queue.py', 5),
+    ('test_four_series_queue.py', 5),
+    ('test_source_replacement.py', 4),
     ('test_site_separation.py', 3),
     ('test_github_fast_verification.py', 5),
     ('test_challenge_passive_resume.py', 6),
@@ -559,21 +561,37 @@ _RETRY_CHILD_CODE = 75
 # Preserve a longer delay when a child explicitly returns the historical
 # source-pause code. No exception-class dependency is required.
 _RETRY_MANUAL_STOP_CODE = 76
+# Explicit engine result: confirmed source gaps only; never full completion.
+_RETRY_DEFERRED_CODE = 77
+# Explicit safety conflict during a one-time repository replacement.
+_RETRY_RESET_BLOCKED_CODE = 78
 # Windows console interruption may be reported as signed or unsigned NTSTATUS.
 _RETRY_INTERRUPT_CODES = {130, -2, -1073741510, 3221225786}
 
 
 def _archive_retry_child(args):
     # Permanent supervisor contract: never import optional acquisition-specific
-    # exception classes or classify failures here. Any uncaught exception exits
-    # nonzero and the parent restarts it, regardless of installed adapter mode
-    # or reusable module revision. The engine retains its own safety checks.
+    # exception classes or classify acquisition errors here. Any uncaught exception
+    # exits nonzero and the parent restarts it. The engine retains its own safety
+    # checks; its optional explicit source-access pause gets a longer delay.
     sys.argv = ['comic_archiver.py', *args]
     try:
         import reusable.engine as engine
         engine.main()
     except KeyboardInterrupt:
         raise SystemExit(130) from None
+    except Exception as exc:
+        from reusable.source_replacement import SourceReplacementBlocked
+        if isinstance(exc, SourceReplacementBlocked):
+            print(str(exc),file=sys.stderr,flush=True)
+            raise SystemExit(_RETRY_RESET_BLOCKED_CODE) from exc
+        # Keep explicit source-access pauses slow even with fast crash restarts.
+        # Older engine releases need not export the optional exception class.
+        cls=getattr(sys.modules.get('reusable.engine'),'SourceAccessPaused',None)
+        if isinstance(cls,type) and isinstance(exc,cls):
+            print('ARCHIVE_SOURCE_ACCESS_PAUSED: '+str(exc),file=sys.stderr,flush=True)
+            raise SystemExit(_RETRY_MANUAL_STOP_CODE) from exc
+        raise
 
 
 def _archive_retry_enabled(args, scope):
@@ -611,7 +629,7 @@ def _run_archive_retry_loop(args, *, call=None, sleep=None):
     current = list(args)
     attempt = 0
     print('ARCHIVE_AUTO_RETRY_ENABLED: every failed archive child restarts automatically; '
-          'only success or Ctrl+C stops the supervisor.', flush=True)
+          'success, Ctrl+C or a source-replacement safety conflict stops the supervisor.', flush=True)
     while True:
         try:
             code = call([sys.executable, '-u', str(ROOT / 'run.py'),
@@ -626,6 +644,11 @@ def _run_archive_retry_loop(args, *, call=None, sleep=None):
             # The engine alone decides whether publication is verified and
             # whether an explicitly authorized shutdown may be scheduled.
             return
+        if code == _RETRY_DEFERRED_CODE and '--require-complete' in current:
+            raise SystemExit(code)
+        if code == _RETRY_RESET_BLOCKED_CODE:
+            print('ARCHIVE_RETRY_STOPPED: source replacement safety conflict; inspect the preceding error.',flush=True)
+            raise SystemExit(code)
         if code in _RETRY_INTERRUPT_CODES:
             print('ARCHIVE_RETRY_STOPPED: child interrupted; saved checkpoints retained.', flush=True)
             raise SystemExit(130)
@@ -634,7 +657,7 @@ def _run_archive_retry_loop(args, *, call=None, sleep=None):
         # restart just like a known recoverable transport error (exit 75).
         # Every child still enforces all existing verification and access gates.
         attempt += 1
-        delay = min(60, 5 * 2 ** min(attempt - 1, 4))
+        delay = 2
         # An access pause still retries indefinitely, but give the operator and
         # source a longer interval; never bypass the engine's access checks.
         if code == _RETRY_MANUAL_STOP_CODE:
@@ -698,6 +721,7 @@ def _run_series_queue(queue, argv, *, call=None, prompt=None):
             raise SystemExit('Stopped without downloading or publishing.')
     shutdown = '--shutdown-on-complete' in _shutdown_choice(
         ['--resume', *[a for a in argv if a in ('--no-shutdown','--shutdown-on-complete')]], prompt=prompt)
+    deferred=[]
     for i, (key, title) in enumerate(queue, 1):
         env = dict(os.environ, **{_QUEUE_ENV: key})
         # Use focused publication when the existing shared registry exists.
@@ -706,17 +730,24 @@ def _run_series_queue(queue, argv, *, call=None, prompt=None):
         args = ['--resume','--authorized','--require-complete', '--open-reader-update-scope',scope]
         if scope == 'comic':
             args.append('--skip-initial-github-check')
-        args.append('--shutdown-on-complete' if shutdown and i==len(queue) else '--no-shutdown')
+        args.append('--shutdown-on-complete' if shutdown and not deferred and i==len(queue) else '--no-shutdown')
         print(f'SERIES_QUEUE_START {i}/{len(queue)} {title} [{key}]',flush=True)
         try:
             code = call([sys.executable,'-u',str(ROOT/'run.py'),*args],cwd=ROOT,env=env)
         except KeyboardInterrupt:
             print('SERIES_QUEUE_STOPPED: Ctrl+C; all verified progress retained.',flush=True)
             raise SystemExit(130) from None
+        if code == _RETRY_DEFERRED_CODE:
+            deferred.append(title)
+            print(f'SERIES_QUEUE_DEFERRED {i}/{len(queue)} {title}; proceeding to next comic; shutdown disabled.',flush=True)
+            continue
         if code != 0:
             print(f'SERIES_QUEUE_STOPPED: {title} exit={code}; later comics have not started. Rerun python run.py to resume.',flush=True)
             raise SystemExit(130 if code in _RETRY_INTERRUPT_CODES else code)
         print(f'SERIES_QUEUE_VERIFIED {i}/{len(queue)} {title}',flush=True)
+    if deferred:
+        print('SERIES_QUEUE_FINISHED_WITH_DEFERRED: '+', '.join(deferred)+'; confirmed source issues remain; no shutdown.',flush=True)
+        return
     print(f'SERIES_QUEUE_COMPLETE: all {len(queue)} comics published and verified.',flush=True)
 
 
@@ -793,6 +824,3 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
-
-
-

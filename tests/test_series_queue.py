@@ -1,3 +1,4 @@
+
 """Offline regression coverage for the opt-in sequential series launcher."""
 import contextlib
 import io
@@ -58,6 +59,12 @@ class SeriesQueueTests(unittest.TestCase):
         self.assertNotIn('--shutdown-on-complete',calls[1][0])
         self.assertIn('--shutdown-on-complete',calls[2][0])
 
+    def test_confirmed_deferred_proceeds_but_suppresses_shutdown(self):
+        calls,code=self.execute((0,77,0),argv=('--authorized','--shutdown-on-complete'))
+        self.assertEqual(code,0)
+        self.assertEqual([x[2] for x in calls],['a','b','c'])
+        self.assertIn('--no-shutdown',calls[2][0])
+
     def test_rights_refusal_stops_before_any_child(self):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             run._run_series_queue(self.queue,['--no-shutdown'],call=lambda *a,**k:self.fail('launched without rights'),prompt=lambda _: 'NO')
@@ -67,6 +74,20 @@ class SeriesQueueTests(unittest.TestCase):
             self.assertEqual(run._configured_series_queue([]),())
         self.assertEqual(run._configured_series_queue(['--status']),())
         self.assertEqual(run._configured_series_queue(['--resume','--authorized']),())
+
+    def test_gap_gate_requires_real_reports_and_complete_catalog(self):
+        import sqlite3,json
+        from reusable import engine
+        db=sqlite3.connect(':memory:');db.execute('CREATE TABLE chapters(chapter_id,url,status,published_url)')
+        url='https://example.test/chapter/2';db.executemany('INSERT INTO chapters VALUES(?,?,?,?)',[('1','https://example.test/chapter/1','PUBLISHED_VERIFIED','https://reader.test/chapter/1'),('2',url,'SOURCE_SERVER_DEFERRED',None)])
+        with tempfile.TemporaryDirectory() as tmp,mock.patch.object(engine,'DATA',Path(tmp)),mock.patch.object(engine,'_catalog_complete',return_value=True):
+            self.assertFalse(engine._only_confirmed_source_gaps(db))
+            folder=Path(tmp)/'temporary_downloads'/'2';folder.mkdir(parents=True)
+            report={'chapter_id':'2','chapter_url':url,'failures':{'5':{'url':'https://cdn.test/page.jpg','status':404,'reason':'confirmed_image_http_404','debugger_confirmed':True}}}
+            (folder/'confirmed_server_failures.json').write_text(json.dumps(report))
+            self.assertTrue(engine._only_confirmed_source_gaps(db))
+            db.execute("UPDATE chapters SET status='DISCOVERED' WHERE chapter_id='1'");self.assertFalse(engine._only_confirmed_source_gaps(db))
+        db.close()
 
     def test_engine_incomplete_publication_is_not_success(self):
         from reusable import engine, title_reconcile
@@ -80,6 +101,7 @@ class SeriesQueueTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(engine,'get_option',return_value=None))
                 stack.enter_context(mock.patch.object(engine,'deploy_run',return_value='https://open-reader.example.workers.dev'))
                 stack.enter_context(mock.patch.object(engine,'all_work_completed',return_value=completed))
+                stack.enter_context(mock.patch.object(engine,'_only_confirmed_source_gaps',return_value=False))
                 stack.enter_context(mock.patch.object(title_reconcile,'reconcile_native_titles'))
                 shutdown=stack.enter_context(mock.patch.object(engine,'request_windows_shutdown_after_completion'))
                 stack.enter_context(mock.patch.object(sys,'argv',['comic_archiver.py','--resume','--authorized','--require-complete','--shutdown-on-complete']))
@@ -92,3 +114,4 @@ class SeriesQueueTests(unittest.TestCase):
                     shutdown.assert_not_called()
 
 if __name__=='__main__':unittest.main()
+

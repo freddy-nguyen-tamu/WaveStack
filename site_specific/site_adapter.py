@@ -97,21 +97,27 @@ import json
 _SERIES = {
     'red-light': ('Red Light', 'manhwaread.com', '/manhwa/red-light/', 'chapter-01/', '#imagesList', '.image-page[data-page]', ' > img.reading-image', 'data-page', 1),
     'cohabitation': ('Cohabitation!', 'www.toongod.org', '/webtoon/cohabitation/', 'chapter-1/', '.reading-content', '.page-break > img.wp-manga-chapter-img[id]', '', 'id', 0),
-    'can-i-help-you-ajeossi': ('Can I Help You? (Ajeossi)', 'mangadna.com', '/manga/can-i-help-you-ajeossi/', 'chapter-1', '.read-content', 'img[alt]', '', 'alt', 1),
+    'can-i-help-you-ajeossi': ('Can I Help You? (Ajeossi)', 'toonily.com', '/serie/can-i-help-you-7638c564/', 'chapter-1/', '.reading-content', '.page-break > img.wp-manga-chapter-img[id]', '', 'id', 0),
     'loser-team-201': ('Loser (Team 201)', 'toonz.to', '/manga/loser-team-201/', 'chapter/0', 'main div:has(> div[data-page-index])', ':scope > div[data-page-index]', ' > img[data-dimmable]', 'data-page-index', 0),
 }
 SERIES_QUEUE=tuple((k,v[0]) for k,v in _SERIES.items())
 _SELECTED=os.environ.get('COMIC_ARCHIVER_QUEUE_ITEM') or SERIES_QUEUE[0][0]
 if _SELECTED not in _SERIES: raise ValueError('Unknown series queue member: '+_SELECTED)
 _SERIES_TITLE,_HOST,_PREFIX,_SEED,_ROOT,_SLOTS,_CHILD,_ATTR,_FIRST=_SERIES[_SELECTED]
-SOURCE_NAME={'red-light':'manhwaread','cohabitation':'toongod','can-i-help-you-ajeossi':'mangadna','loser-team-201':'toonz'}[_SELECTED]+'-'+_SELECTED
+SOURCE_NAME={'red-light':'manhwaread','cohabitation':'toongod','can-i-help-you-ajeossi':'toonily','loser-team-201':'toonz'}[_SELECTED]+'-'+_SELECTED
 SERIES_SLUG_HINT=_SELECTED
 SOURCE_BROWSER_TRANSPORT='extension'
 STATE_STORAGE_MODE='scoped'
-TITLE_ADAPTER_VERSION='native-four-series-ordered-dom-v1'
+TITLE_ADAPTER_VERSION='native-four-series-ordered-dom-v2' if _SELECTED=='can-i-help-you-ajeossi' else 'native-four-series-ordered-dom-v1'
+# Explicit one-time source replacement, only for the selected queue member.
+# Never infer a reset from a change of domain or title.
+ARCHIVE_SOURCE_RESET = ({'id':'ajeossi-toonily-20261129-v1',
+    'slug':_SELECTED, 'old_scope':'mangadna-can-i-help-you-ajeossi',
+    'old_url_prefix':'https://mangadna.com/manga/can-i-help-you-ajeossi/'}
+    if _SELECTED=='can-i-help-you-ajeossi' else None)
 ALLOWED_HOSTS=tuple(v[1] for v in _SERIES.values())
 # Only observed CDN hosts for passive eager capture. No new CDN fetches.
-BRIDGE_IMAGE_HOSTS=('i.tngcdn.com','cdn03.mangadna.com')
+BRIDGE_IMAGE_HOSTS=('i.tngcdn.com','data.tnlycdn.com')
 EXTENSION_MATCHES=tuple('https://'+v[1]+v[2]+'*' for v in _SERIES.values())
 _BASE='https://'+_HOST+_PREFIX
 DEFAULT_START_URL=_BASE+_SEED
@@ -136,7 +142,7 @@ def _chapter_url(raw,base=None):
     else: pattern=r'chapter-\d+(?:[.-]\d+)?(?:-[a-z0-9]+)*'
     if not re.fullmatch(pattern,route): return None
     # Native routes have different trailing slash conventions. Preserve canonical style.
-    return _BASE+route+('/' if _SELECTED in ('red-light','cohabitation') else '')
+    return _BASE+route+('/' if _SELECTED in ('red-light','cohabitation','can-i-help-you-ajeossi') else '')
 
 
 def _number(text):
@@ -168,6 +174,10 @@ def _canonical(soup):
 
 def title_from_html(soup):
     if not _canonical(soup): return None
+    if _SELECTED=='can-i-help-you-ajeossi':
+        heading=soup.select_one('#chapter-heading')
+        if heading and re.fullmatch(r'Can I Help You\?\s+Chapter\s+'+re.escape(_route_number(_canonical(soup)))+r'(?:\s+.*)?',heading.get_text(' ',strip=True),re.I): return _SERIES_TITLE
+        return None
     if any(_SERIES_TITLE.casefold() in h.get_text(' ',strip=True).casefold() for h in soup.select('h1,h2,title')): return _SERIES_TITLE
     return None
 
@@ -186,7 +196,9 @@ def _native_catalog(raw,page_url):
         return None
     if _SELECTED=='red-light': groups=[soup.select('a.chapter-item[href]')]
     elif _SELECTED=='cohabitation': groups=[m.select('option[data-redirect]') for m in soup.select('select.single-chapter-select')]
-    else: groups=[m.select('option[data-c]') for m in soup.select('select.navi-change-chapter')]
+    else:
+        groups=[soup.select('#'+region+' .chapter-options .chapter-option[data-redirect]') for region in ('manga-reading-nav-head','manga-reading-nav-foot')]
+        if any(not rows for rows in groups): raise RuntimeError('Native Toonily header/footer catalog not ready')
     catalogs=[]
     for rows in groups:
         if not rows: continue
@@ -196,6 +208,8 @@ def _native_catalog(raw,page_url):
             u=_chapter_url(raw_url,_BASE); label=a.get_text(' ',strip=True)
             if not u or not label: raise RuntimeError(f'Invalid native row: {raw_url!r}, {label!r}')
             k=chapter_identity(a,u,label)
+            if _SELECTED=='can-i-help-you-ajeossi' and (a.get('data-value')!=u[len(_BASE):].rstrip('/') or _number(label)!=k):
+                raise RuntimeError('Native Toonily menu route/label disagreement')
             if k in entries and entries[k]!=(u,label): raise RuntimeError('Conflicting native chapter identity '+k)
             entries[k]=(u,label)
         catalogs.append(entries)

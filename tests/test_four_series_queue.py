@@ -19,7 +19,8 @@ def adapter(key):
 
 
 def doc(a,body,url=None):
-    return f'<html><head><link rel="canonical" href="{url or a.DEFAULT_START_URL}"></head><body><h1>{a._SERIES_TITLE} Chapter {a._route_number(url or a.DEFAULT_START_URL)}</h1>{body}</body></html>'
+    title = "Can I Help You?" if a._SELECTED=="can-i-help-you-ajeossi" else a._SERIES_TITLE
+    return f'<html><head><link rel="canonical" href="{url or a.DEFAULT_START_URL}"></head><body><h1 id="chapter-heading">{title} Chapter {a._route_number(url or a.DEFAULT_START_URL)}</h1>{body}</body></html>'
 
 
 class FourSeriesTests(unittest.TestCase):
@@ -42,23 +43,23 @@ class FourSeriesTests(unittest.TestCase):
                 for n in range(1,count+1):
                     route=f'chapter-{n:02d}' if k=='red-light' else f'chapter-{n}'
                     if n==count and k!='can-i-help-you-ajeossi':route+='-the-end'
-                    url=a._BASE+route+('/' if k!='can-i-help-you-ajeossi' else '')
-                    title=f'Chapter {n}'+(' - The End' if n==count and k!='can-i-help-you-ajeossi' else '')
+                    url=a._BASE+route+'/'
+                    title=f'Chapter {n}'+(' - The End' if n==count else '')
                     if k=='red-light':rows.append(f'<a class="chapter-item" href="{url}">{title}</a>')
                     elif k=='cohabitation':rows.append(f'<option data-redirect="{url}">{title}</option>')
-                    else:rows.append(f'<option data-c="{route}">{title}</option>')
-                wrap=lambda x:x if k=='red-light' else '<select class="'+('single-chapter-select' if k=='cohabitation' else 'navi-change-chapter')+'">'+x+'</select>'
+                    else:rows.append(f'<div class="chapter-option" data-value="{route}" data-redirect="{url}">{title}</div>')
+                wrap=lambda x: ''.join(f'<div id="{region}"><div class="chapter-options">{x}</div></div>' for region in ('manga-reading-nav-head','manga-reading-nav-foot')) if k=='can-i-help-you-ajeossi' else x if k=='red-light' else '<select class="'+('single-chapter-select' if k=='cohabitation' else 'navi-change-chapter')+'">'+x+'</select>'
                 raw=doc(a,wrap(''.join(reversed(rows))))
                 cat=a._native_catalog(raw,a.DEFAULT_START_URL)
                 self.assertEqual(len(cat),count);self.assertEqual(cat[0][0],'1');self.assertEqual(cat[-1][0],str(count))
-                self.assertEqual(cat[-1][2],f'Chapter {count}'+(' - The End' if k!='can-i-help-you-ajeossi' else ''))
+                self.assertEqual(cat[-1][2],f'Chapter {count}'+' - The End')
                 with self.assertRaisesRegex(RuntimeError,'incomplete'):a._native_catalog(doc(a,wrap(rows[0])),a.DEFAULT_START_URL)
 
     def test_all_native_slots_including_unmounted(self):
         for k,body,expected in [
             ('red-light','<div id="imagesList"><div class="image-page" data-page="1"><img class="reading-image" alt="Page 1"></div><div class="image-page" data-page="2"><img class="reading-image" alt="Page 2"></div></div>',2),
             ('cohabitation','<div class="reading-content"><div class="page-break"><img class="wp-manga-chapter-img" id="image-0"></div></div>',1),
-            ('can-i-help-you-ajeossi','<div class="read-content"><img alt="Example - Chapter 1 Page 1"></div>',1),
+            ('can-i-help-you-ajeossi','<div class="reading-content"><div class="page-break"><img class="wp-manga-chapter-img" id="image-0"></div></div>',1),
             ('loser-team-201','<main><div><div data-page-index="0"><img data-dimmable alt="Page 1"></div><div data-page-index="1"><div></div></div></div></main>',2),
         ]:
             with self.subTest(k=k):

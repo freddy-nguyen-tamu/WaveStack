@@ -15,10 +15,10 @@
     "http://127.0.0.1:18765/*",
     "https://manhwaread.com/*",
     "https://www.toongod.org/*",
-    "https://mangadna.com/*",
+    "https://toonily.com/*",
     "https://toonz.to/*",
     "https://i.tngcdn.com/*",
-    "https://cdn03.mangadna.com/*"
+    "https://data.tnlycdn.com/*"
   ],
   "background": {
     "scripts": [
@@ -34,7 +34,7 @@
       "matches": [
         "https://manhwaread.com/manhwa/red-light/*",
         "https://www.toongod.org/webtoon/cohabitation/*",
-        "https://mangadna.com/manga/can-i-help-you-ajeossi/*",
+        "https://toonily.com/serie/can-i-help-you-7638c564/*",
         "https://toonz.to/manga/loser-team-201/*"
       ],
       "js": [

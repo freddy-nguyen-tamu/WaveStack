@@ -1,3 +1,5 @@
+
+
 'use strict';
 const $=id=>document.getElementById(id), api='/api/arcade/', MAX=16*1024*1024;
 let checkpointKind='', fullCheckpoint=false;
@@ -47,10 +49,24 @@ async function loadDisc(game){
 }
 
 // Compress in the browser, not the Free Worker; local drafts remain raw emulator bytes.
-function to64(bytes){if(typeof bytes.toBase64==='function')return bytes.toBase64();let out='';for(let i=0;i<bytes.length;i+=24576)out+=btoa(String.fromCharCode(...bytes.subarray(i,i+24576)));return out;}
-function from64(s){if(typeof Uint8Array.fromBase64==='function')return Uint8Array.fromBase64(s);const raw=atob(s),b=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)b[i]=raw.charCodeAt(i);return b;}
-async function encodeSave(bytes){if(typeof CompressionStream==='function'&&bytes.length>=1024){const gz=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());if(gz.length<bytes.length)return 'gzip:'+to64(gz);}return 'raw:'+to64(bytes);}
-async function decodeSave(wire){const prefix=wire.startsWith('raw:')?4:wire.startsWith('gzip:')?5:0;if(!prefix||wire.length>4*Math.ceil(MAX/3)+5)throw Error('Invalid cloud checkpoint encoding');const bytes=from64(wire.slice(prefix));if(prefix===4){if(bytes.length>MAX)throw Error('Checkpoint too large');return bytes;}if(typeof DecompressionStream!=='function')throw Error('Browser does not support gzip save restoration');const reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();let n=0,parts=[];try{while(true){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>MAX){await reader.cancel();throw Error('Checkpoint too large');}parts.push(value);}}finally{reader.releaseLock();}const out=new Uint8Array(n);let offset=0;for(const part of parts){out.set(part,offset);offset+=part.length;}return out;}
+// Compression and base64 work run off the emulation/UI thread. Keep the raw
+// checkpoint in IndexedDB first; a blocked worker falls back to the same codec.
+async function encodeSave(bytes){
+ if(typeof Worker==='function'){
+  let w,timeout;
+  try{return await new Promise((resolve,reject)=>{
+   w=new Worker('/arcade/arcade_codec.js?v=11-save-revision');
+   timeout=setTimeout(()=>reject(Error('Save codec worker timed out')),45000);
+   w.onmessage=e=>typeof e.data?.wire==='string'?resolve(e.data.wire):reject(Error(e.data?.error||'Invalid codec response'));
+   w.onerror=()=>reject(Error('Save codec worker unavailable'));
+   w.onmessageerror=()=>reject(Error('Save codec message failed'));
+   // Do not transfer the live buffer: draft/checksum and export still own it.
+   w.postMessage({bytes});
+  });}catch(e){console.warn('ARCADE_CODEC_FALLBACK',e.message);}finally{clearTimeout(timeout);w?.terminate();}
+ }
+ return ArcadeCodec.encodeSave(bytes);
+}
+const decodeSave=wire=>ArcadeCodec.decodeSave(wire);
 // arcade-save-v7: scoped Flash storage and verified PlayStation checkpoint capture.
 const CARD_TAG=new TextEncoder().encode('OR-PSX-CARD-V7\0');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -58,33 +74,39 @@ function asBytes(x){if(x instanceof ArrayBuffer)return new Uint8Array(x).slice()
 function isCard(x){return !!x&&x.length>CARD_TAG.length&&CARD_TAG.every((b,i)=>x[i]===b);}
 function wrapCard(x){const out=new Uint8Array(CARD_TAG.length+x.length);out.set(CARD_TAG);out.set(x,CARD_TAG.length);return out;}
 function validSOL(v){try{if(typeof v!=='string'||v.length<16||v.length>4*Math.ceil(MAX/3))return false;const h=atob(v.slice(0,16));return h.charCodeAt(0)===0&&h.charCodeAt(1)===191&&h.slice(6,10)==='TCSO';}catch{return false;}}
-function flashStorage(url,initial,onWrite){
- const native=window.localStorage, u=new URL(url,location.href), host=u.hostname+'/', path=u.pathname.replace(/^\//,'');
- const root=host+path+'/', folder=host+path.slice(0,path.lastIndexOf('/')+1);
- // The core uses host/localPath/name, including host//name for explicit root scope.
- // Only migrate known game-specific legacy records; never scan other site data into cloud.
+function flashStorage(url,initial){
+ const native=window.localStorage,u=new URL(url,location.href),host=u.hostname+'/',path=u.pathname.replace(/^\//,'');
+ const root=host+path+'/',folder=host+path.slice(0,path.lastIndexOf('/')+1);
  const allowed=k=>typeof k==='string'&&k.startsWith(host)&&k.length<4096&&!k.split('/').some(p=>p.startsWith('.'));
  const known=k=>allowed(k)&&(k.startsWith(root)||k.startsWith(folder)||/chaos[-_ ]?faction[-_ ]?2/i.test(k));
- const map=new Map();let hadNative=false;
- if(initial){const data=JSON.parse(new TextDecoder().decode(initial));if(data.format!=='ruffle-sharedobjects-v1'||!Array.isArray(data.entries))throw Error('Unrecognized Flash save');for(const p of data.entries){if(!Array.isArray(p)||p.length!==2||p.some(x=>typeof x!=='string'))throw Error('Invalid Flash SharedObject checkpoint');if(allowed(p[0])&&validSOL(p[1]))map.set(p[0],p[1]);}if(data.entries.length&&!map.size)throw Error('Previous Flash checkpoint contains no valid SharedObjects; preserved for recovery');hadNative=true;}
- else{for(let i=0;i<native.length;i++){const k=native.key(i);if(known(k)){const v=native.getItem(k);if(validSOL(v)){map.set(k,v);hadNative=true;}}}}
- // A game-specific shadow Storage supports WebIDL named properties AND method calls.
- // It is confined to this document; real Open Reader localStorage is never copied wholesale.
- const misc=new Map(), removed=new Set();const all=()=>new Map([...misc,...map]);
- // Recover legacy root-scoped SharedObjects only when the game asks for that exact key.
- const get=k=>{k=String(k);if(map.has(k))return map.get(k);if(misc.has(k))return misc.get(k);if(!initial&&!removed.has(k)&&allowed(k)){const v=native.getItem(k);if(validSOL(v)){map.set(k,v);hadNative=true;onWrite();return v;}}return undefined;};
- const set=(k,v)=>{k=String(k);v=String(v);removed.add(k);if(allowed(k)&&validSOL(v)){if(map.get(k)!==v){map.set(k,v);hadNative=true;onWrite();}}else{if(map.delete(k)){hadNative=true;onWrite();}misc.set(k,v);}};
- const del=k=>{k=String(k);removed.add(k);misc.delete(k);if(map.delete(k)){hadNative=true;onWrite();}};
- const methods={getItem:k=>get(k)??null,setItem:set,removeItem:del,key:i=>[...all().keys()][Number(i)]??null,clear:()=>{misc.clear();if(map.size){for(const k of map.keys())removed.add(k);map.clear();hadNative=true;onWrite();}}};
- const target=Object.create(Storage.prototype), proxy=new Proxy(target,{
-  get(t,k){if(k==='length')return all().size;if(Object.hasOwn(methods,k))return methods[k];if(k===Symbol.toStringTag)return 'Storage';return typeof k==='string'?get(k):undefined;},
-  set(t,k,v){set(k,v);return true;},deleteProperty(t,k){del(k);return true;},
-  ownKeys(){return [...all().keys()];},has(t,k){return k==='length'||Object.hasOwn(methods,k)||all().has(k);},
-  getOwnPropertyDescriptor(t,k){if(all().has(k))return {value:all().get(k),configurable:true,enumerable:true,writable:true};}
- });
- Object.defineProperty(window,'localStorage',{configurable:true,get:()=>proxy});
- if(window.localStorage!==proxy)throw Error('Could not attach Flash save storage');
- return ()=>hadNative?new TextEncoder().encode(JSON.stringify({format:'ruffle-sharedobjects-v1',entries:[...map].sort((a,b)=>a[0].localeCompare(b[0]))})):null;
+ const scan=()=>{const m=new Map();for(let i=0;i<native.length;i++){const k=native.key(i);if(allowed(k)){const v=native.getItem(k);if(validSOL(v))m.set(k,v);}}return m;};
+ const owned=new Set(),baseline=scan(),externalWrites=new Set();
+ window.addEventListener('storage',e=>{if(e.storageArea===native&&e.key&&allowed(e.key)&&!known(e.key)&&!owned.has(e.key))externalWrites.add(e.key);});
+ // Restore only validated game save records, never the site's unrelated data.
+ // A real native Storage object is required by Ruffle's WebAssembly WebIDL
+ // bindings. A Proxy over Storage.prototype can fail native receiver checks.
+ if(initial){const data=JSON.parse(new TextDecoder().decode(initial));if(data.format!=='ruffle-sharedobjects-v1'||!Array.isArray(data.entries))throw Error('Unrecognized Flash save');
+  for(const p of data.entries){if(!Array.isArray(p)||p.length!==2||!allowed(p[0])||!validSOL(p[1]))throw Error('Invalid Flash SharedObject checkpoint; previous save preserved');owned.add(p[0]);}
+  if(!owned.size&&data.entries.length)throw Error('No valid Flash SharedObjects');
+  const touched=new Set([...owned,...[...baseline.keys()].filter(known)]);
+  const original=new Map([...touched].map(k=>[k,native.getItem(k)]));
+  try{for(const [k,v] of data.entries)native.setItem(k,v);for(const k of baseline.keys())if(known(k)&&!owned.has(k))native.removeItem(k);}
+  catch(e){for(const [k,v] of original)try{if(v===null)native.removeItem(k);else native.setItem(k,v);}catch{}throw Error('Cannot restore native Flash save: '+e.message);}
+ }else for(const k of baseline.keys())if(known(k))owned.add(k);
+ let hadNative=owned.size>0,lastSnapshot=null,lastText=null;
+ // Game-specific native scope and exact prior cloud keys only. Root-scoped
+ // keys newly written by this running Flash instance are detected via native
+ // changes since startup. No unrelated site preferences are exported.
+ const capture=()=>{const current=scan();for(const [k,v] of current)if(known(k)||(!externalWrites.has(k)&&(!baseline.has(k)||baseline.get(k)!==v)))owned.add(k);
+  const entries=[...owned].filter(k=>current.has(k)).map(k=>[k,current.get(k)]).sort((a,b)=>a[0].localeCompare(b[0]));
+  if(entries.length)hadNative=true;if(!hadNative)return null;
+  // Do not replace an existing checkpoint with an empty snapshot if the
+  // emulator has not yet recreated its storage after load.
+  if(!entries.length)return null;
+  const text=JSON.stringify({format:'ruffle-sharedobjects-v1',entries});if(text!==lastText){lastText=text;lastSnapshot=new TextEncoder().encode(text);}
+  return lastSnapshot;
+ };
+ return capture;
 }
 async function capturePSX(gm,hasFull){
  let reason='empty state';
@@ -92,7 +114,7 @@ async function capturePSX(gm,hasFull){
   try{const bytes=asBytes(await gm.getState());if(bytes?.length){if(bytes.length>MAX)throw Error('full state exceeds 16 MiB');return bytes;}reason='core returned zero bytes';}catch(e){reason=e.message||String(e);}
   if(i<2)await sleep(150*(i+1));
  }
- if(hasFull())throw Error('Full PlayStation state unavailable ('+reason+'); previous full checkpoint preserved');
+ if(hasFull())throw Error('Full PlayStation state unavailable ('+reason+'); previous full checkpoint preserved. Try single-thread compatibility mode after exporting your local checkpoint.');
  try{const card=asBytes(await gm.getSaveFile());if(card?.length===131072&&card[0]===77&&card[1]===67)return wrapCard(card);throw Error('No valid 128 KiB memory card available');}catch(e){throw Error('PlayStation state unavailable ('+reason+'); memory card fallback: '+e.message);}
 }
 async function restorePSX(gm,bytes){
@@ -102,37 +124,105 @@ async function restorePSX(gm,bytes){
  gm.writeFile(p,card);gm.loadSaveFiles();
 }
 
-async function cloudRead(){const r=await req(savePath());if(r.status===404)return {etag:null,bytes:null};await expect(r);const tag=r.headers.get('ETag');if(!tag)throw Error('Cloud save missing revision');return {etag:tag,bytes:await decodeSave(await r.text())};}
+// Application revisions are opaque database tokens, not HTTP representation
+// validators. A CDN can weaken/rewrite an ETag during content encoding.
+function canonicalRevision(value){const m=/^(?:W\/)?"([a-f0-9]{32,64})"$/.exec(value||'');return m?'"'+m[1]+'"':null;}
+function responseRevision(r){const raw=r.headers.get('X-Arcade-Revision');if(raw!==null){if(!/^[a-f0-9]{32,64}$/.test(raw))throw Error('Invalid cloud save revision');return '"'+raw+'"';}return canonicalRevision(r.headers.get('ETag'));}
+async function cloudRead(){const r=await req(savePath());if(r.status===404){if((await r.text()).trim())throw Error('Game save endpoint unavailable (HTTP 404)');return {etag:null,bytes:null};}await expect(r);const tag=responseRevision(r);if(!tag)throw Error('Cloud save missing revision');return {etag:tag,bytes:await decodeSave(await r.text())};}
+async function putCheckpoint(bytes,hash,base){
+ const wire=await encodeSave(bytes);let lastError;
+ if(base!==null&&!canonicalRevision(base))throw Error('Invalid local base revision; export checkpoint before reloading');
+ const revision=base?canonicalRevision(base).slice(1,-1):'none';
+ for(let attempt=0;attempt<3;attempt++){
+  let r;
+  try{r=await req(savePath(),{method:'PUT',headers:{'Content-Type':'text/plain; charset=utf-8','X-Arcade-Base-Revision':revision},body:wire,signal:AbortSignal.timeout(60000)});
+   if(r.ok){const tag=responseRevision(r);if(tag)return tag;}
+   if(r.status===428)throw Error('Cloud save revision protocol rejected (HTTP 428); deploy matching Arcade client and Worker, then refresh');
+   if(![409,412,408,500,502,503,504].includes(r.status)&&!r.ok)await expect(r);
+   lastError=Error('Cloud write not acknowledged (HTTP '+r.status+')');
+  }catch(e){lastError=e;if(r&&!r.ok&&![409,412,408,500,502,503,504].includes(r.status))throw e;}
+  // A timed-out write might already have committed. Inspect the current
+  // revision and bytes before any retry; never overwrite another device.
+  const current=await cloudRead();
+  if(current.bytes&&await digest(current.bytes)===hash)return current.etag;
+  if(current.etag!==base||r?.status===409||r?.status===412){blocked=true;throw Error('Cloud conflict: another device updated the save; export the local checkpoint');}
+  if(attempt<2)await sleep(1000*(attempt+1));
+ }
+ throw lastError||Error('Cloud checkpoint not acknowledged');
+}
 async function checkpoint(force=false){
  if(!ready||!capture||blocked){if(force)status(blocked?'Cloud save blocked; resolve the previous error or conflict.':'Game is not ready to save yet.',true);return false;}
  if(running){await running;return force?checkpoint(true):false;}
  running=(async()=>{try{
-  if(force)status('Capturing game progress…');const raw=await capture();if(!raw||!raw.byteLength){if(force)status(active.engine==='ruffle'?'Flash has not written native progress yet. Finish a level or use the in-game save, then retry.':'Emulator returned no checkpoint; previous save preserved.',true);return false;}
+  if(force)status('Capturing game progress…');const captureStart=performance.now();const raw=await capture();lastCaptureMs=performance.now()-captureStart;if(!raw||!raw.byteLength){if(force)status(active.engine==='ruffle'?'No native Flash save detected yet. Finish a level or use the in-game save, then retry; Ruffle cannot snapshot arbitrary gameplay.':'Emulator returned no checkpoint; previous save preserved.',true);return false;}
   checkpointKind=active.engine==='ruffle'?'Flash native progress':isCard(raw)?'PlayStation memory card (in-game progress only)':'Full emulator state';
   const bytes=new Uint8Array(raw);if(bytes.length>MAX)throw Error('Checkpoint exceeds 16 MiB');const hash=await digest(bytes);
   if(hash===lastHash){if(force)status(checkpointKind+' already synced.');return true;}
   await setDraft({bytes,hash,base:etag,pending:true});if(active.engine==='psx'&&!isCard(bytes))fullCheckpoint=true;
-  const r=await req(savePath(),{method:'PUT',headers:{'Content-Type':'text/plain; charset=utf-8',...(etag?{'If-Match':etag}:{'If-None-Match':'*'})},body:await encodeSave(bytes),signal:AbortSignal.timeout(60000)});
-  if(r.status===412||r.status===409){blocked=true;status('Cloud conflict: another device updated the shared save. Export this local checkpoint before reopening; cloud save was not overwritten.',true);return false;}
-  await expect(r);const next=r.headers.get('ETag');if(!next)throw Error('Cloud write response missing revision');etag=next;lastHash=hash;lastCloud=Date.now();if(active.engine==='psx'&&!isCard(bytes))fullCheckpoint=true;await setDraft({bytes,hash,base:etag,pending:false});status(checkpointKind+' cloud saved ('+bytes.length.toLocaleString()+' bytes) at '+new Date(lastCloud).toLocaleTimeString()+'. Safe to continue on another device.');return true;
- }catch(e){status('Cloud save not confirmed: '+e.message+'. Local checkpoint retained if browser storage is available.',true);return false;}})();
+  const next=await putCheckpoint(bytes,hash,etag);etag=next;lastHash=hash;lastCloud=Date.now();if(active.engine==='psx'&&!isCard(bytes))fullCheckpoint=true;await setDraft({bytes,hash,base:etag,pending:false});status(checkpointKind+' cloud saved ('+bytes.length.toLocaleString()+' bytes) at '+new Date(lastCloud).toLocaleTimeString()+'. Safe to continue on another device.');return true;
+ }catch(e){console.error('ARCADE_SAVE_FAILED',active?.engine,e?.name,e?.message);status('Cloud save not confirmed: '+e.message+'. Local checkpoint retained if browser storage is available.',true);return false;}})();
  try{return await running;}finally{running=null;}
 }
+// Arcade-only execution settings. No changes to system permissions or site-wide security.
+const performanceParams=new URLSearchParams(location.search);
+const renderers=['auto','wgpu-webgl','webgl','webgpu','canvas'];
+const currentRenderer=()=>renderers.includes(performanceParams.get('renderer'))?performanceParams.get('renderer'):'auto';
+const threadedPSX=()=>performanceParams.get('performance')!=='compat'&&window.crossOriginIsolated===true&&typeof SharedArrayBuffer==='function'&&(navigator.hardwareConcurrency||1)>1;
+function gpuProbe(){
+ const canvas=document.createElement('canvas');let gl=null;
+ try{
+  const opts={failIfMajorPerformanceCaveat:true,powerPreference:'high-performance'};
+  gl=canvas.getContext('webgl2',opts)||canvas.getContext('webgl',opts);
+  if(!gl)return {available:false,renderer:'No accelerated WebGL context (blocked, unsupported, or software fallback)'};
+  const ext=gl.getExtension('WEBGL_debug_renderer_info');
+  const renderer=ext?String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)):String(gl.getParameter(gl.RENDERER));
+  const software=/swiftshader|llvmpipe|software raster|softpipe|basic render|lavapipe/i.test(renderer);
+  return {available:!software,renderer};
+ }catch(e){return {available:false,renderer:'WebGL probe failed: '+e.message};}
+ finally{try{gl?.getExtension('WEBGL_lose_context')?.loseContext();}catch{}}
+}
+let lastCaptureMs=null, autosaveMs=30000;
+function configurePerformance(game){
+ const psx=game.engine==='psx',flash=game.engine==='ruffle';
+ if(!psx&&!flash)return;
+ $('performance').hidden=false;
+ const gpu=gpuProbe(), mode=psx?(threadedPSX()?'Threaded PlayStation core requested':'Single-thread PlayStation core'):'Ruffle renderer: '+currentRenderer();
+ $('hardware-info').textContent=`Local browser execution • ${navigator.hardwareConcurrency||'unknown'} logical CPU threads • ${mode} • ${gpu.renderer}`;
+ if(!gpu.available){$('gpu-warning').hidden=false;$('gpu-warning').textContent='Accelerated WebGL was not detected. Check chrome://gpu and enable graphics acceleration in chrome://settings/system, then restart Chrome. This probe does not prove which renderer the game selected.';}
+ const selector=$('runtime-mode');selector.replaceChildren();
+ for(const [value,label] of psx?[['auto','Local threaded (automatic)'],['compat','Compatibility (single-thread)']]:[['auto','Automatic GPU renderer'],['wgpu-webgl','WGPU / WebGL'],['webgl','Direct WebGL'],['webgpu','WebGPU (experimental)'],['canvas','Canvas (compatibility)']]){
+  const option=document.createElement('option');option.value=value;option.textContent=label;selector.append(option);
+ }
+ selector.value=psx?(performanceParams.get('performance')==='compat'?'compat':'auto'):currentRenderer();
+ $('apply-runtime').onclick=async()=>{
+  const value=selector.value;const url=new URL(location.href);url.searchParams.set(psx?'performance':'renderer',value);
+  if(url.href===location.href)return;
+  if(ready&&!blocked){if(!await checkpoint(true)&&!confirm('Cloud save not confirmed. Restart the emulator anyway? Recent progress may be lost.'))return;}
+  else if(!confirm('Restart the emulator with the selected mode?'))return;
+  location.assign(url.href);
+ };
+ const interval=$('autosave-interval');interval.onchange=()=>{autosaveMs=Number(interval.value);if(![0,30000,120000].includes(autosaveMs))autosaveMs=30000;clearInterval(timer);if(ready&&autosaveMs)timer=setInterval(()=>void checkpoint(),autosaveMs);};
+ $('measure').onclick=()=>{
+  const button=$('measure');button.disabled=true;let start=performance.now(),prev=start,frames=0,slow=0,longest=0;
+  const tick=now=>{const dt=now-prev;prev=now;frames++;if(dt>50)slow++;longest=Math.max(longest,dt);if(now-start<5000&&!document.hidden){requestAnimationFrame(tick);return;}
+   const report=`Page animation callbacks: ${(frames*1000/Math.max(1,now-start)).toFixed(1)}/s; ${slow} gaps over 50 ms; longest ${Math.round(longest)} ms. Last save capture: ${lastCaptureMs===null?'not measured':Math.round(lastCaptureMs)+' ms'}. Page callbacks are not game FPS.`;
+   $('frame-report').textContent=report;console.info('ARCADE_PERFORMANCE',report);button.disabled=false;};requestAnimationFrame(tick);
+ };
+}
 async function start(game){active=game;$('player').hidden=false;$('title').textContent=game.title;$('save').disabled=true;$('exit').disabled=true;localKey=profile+'/'+game.id+'/'+game.version;
- status('Checking cloud checkpoint before starting…');const cloud=await cloudRead();etag=cloud.etag;lastHash=cloud.bytes?await digest(cloud.bytes):'';
+ configurePerformance(game);status('Checking cloud checkpoint before starting…');const cloud=await cloudRead();etag=cloud.etag;lastHash=cloud.bytes?await digest(cloud.bytes):'';
  try{draft=await local('get');}catch{draft=null;}
  let initial=cloud.bytes;fullCheckpoint=game.engine==='psx'&&!!cloud.bytes&&!isCard(cloud.bytes);
- if(draft?.pending&&draft?.bytes&&draft.hash!==lastHash){if(draft.base===etag){if(confirm('A newer unsynced checkpoint exists on this device. Resume it and sync to cloud?'))initial=new Uint8Array(draft.bytes);else await setDraft({bytes:initial,hash:lastHash,base:etag,pending:false});}else{blocked=true;status('An unsynced local checkpoint conflicts with cloud progress. Export it, then choose Reload cloud to discard this local draft.',true);const b=document.createElement('button');b.textContent='Reload cloud (discard local draft)';b.onclick=async()=>{if(confirm('Discard the conflicting local checkpoint?')){await local('delete');location.reload();}};$('player').append(b);return;}}
+ if(draft?.pending&&draft?.bytes&&draft.hash!==lastHash){if((draft.base===null&&etag===null)||(etag!==null&&canonicalRevision(draft.base)===etag)){if(confirm('A newer unsynced checkpoint exists on this device. Resume it and sync to cloud?'))initial=new Uint8Array(draft.bytes);else await setDraft({bytes:initial,hash:lastHash,base:etag,pending:false});}else{blocked=true;status('An unsynced local checkpoint conflicts with cloud progress. Export it, then choose Reload cloud to discard this local draft.',true);const b=document.createElement('button');b.textContent='Reload cloud (discard local draft)';b.onclick=async()=>{if(confirm('Discard the conflicting local checkpoint?')){await local('delete');location.reload();}};$('player').append(b);return;}}
  if(initial===cloud.bytes && cloud.bytes)await setDraft({bytes:cloud.bytes,hash:lastHash,base:etag,pending:false});
- function begin(){ready=true;$('save').disabled=false;$('exit').disabled=false;status(initial?'Saved checkpoint supplied to emulator. Cloud autosave enabled.':'Game started. Cloud autosave enabled.');timer=setInterval(()=>void checkpoint(),30000);if(initial&&draft?.pending&&draft.hash!==lastHash)void checkpoint();}
+ function begin(){ready=true;$('save').disabled=false;$('exit').disabled=false;status((initial?'Saved checkpoint supplied to emulator. ':'Game started. ')+(autosaveMs?'Cloud autosave enabled.':'Periodic autosave off; use Save now or Save & return.'));if(autosaveMs)timer=setInterval(()=>void checkpoint(),autosaveMs);if(initial&&draft?.pending&&draft.hash!==lastHash)void checkpoint();}
  if(game.engine==='ruffle'){
-  let flushTimer=null;
-  capture=flashStorage(romPath(game.files[0]),initial,()=>{clearTimeout(flushTimer);flushTimer=setTimeout(()=>{if(ready)void checkpoint();},1000);});
-  window.RufflePlayer={config:{autoplay:'on',allowScriptAccess:false,allowNetworking:'internal'}};await script('/arcade/ruffle/ruffle.js');const player=window.RufflePlayer.newest().createPlayer();$('game').append(player);await player.ruffle().load({url:romPath(game.files[0]),autoplay:'on',allowScriptAccess:false,allowNetworking:'internal'});begin();status(initial?'Flash native save restored. New progress syncs every 30 seconds.':'Flash loaded. Progress syncs after the game writes its native save.');if(capture())void checkpoint();
+  capture=flashStorage(romPath(game.files[0]),initial);
+  const renderer=currentRenderer();const renderConfig=renderer==='auto'?{}:{preferredRenderer:renderer};window.RufflePlayer={config:{autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig}};await script('/arcade/ruffle/ruffle.js');const player=window.RufflePlayer.newest().createPlayer();$('game').append(player);await player.ruffle().load({url:romPath(game.files[0]),autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig});begin();status(initial?'Flash native save restored.':'Flash loaded. Progress syncs after the game writes its native save (if autosave enabled).');if(capture()&&autosaveMs)void checkpoint();
  }else{
   const psx=game.engine==='psx';const gameUrl=psx?await loadDisc(game):romPath(game.files[0]);
   const bios=psx&&game.bios?game.files.find(f=>f.name===game.bios):null;
-  const base='https://cdn.emulatorjs.org/4.2.3/data/';Object.assign(window,{EJS_player:'#game',EJS_core:psx?'pcsx_rearmed':'mame2003_plus',EJS_gameUrl:gameUrl,...(psx?{EJS_gameName:gameUrl.name,EJS_disableCue:true,EJS_defaultOptions:{retroarch_core:'pcsx_rearmed'},...(bios?{EJS_biosUrl:romPath(bios)}:{})}:{}),EJS_pathtodata:base,EJS_gameID:parseInt((await digest(new TextEncoder().encode(localKey))).slice(0,8),16),EJS_startOnLoaded:true,EJS_threads:false,EJS_disableDatabases:true,EJS_onGameStart:async()=>{try{const emulator=window.EJS_emulator;const gm=emulator?.gameManager;if(psx&&emulator?.getCore?.()!=='pcsx_rearmed')throw Error('Unexpected PlayStation core; cloud saves disabled to protect compatibility');if(!gm||typeof gm.getState!=='function'||typeof gm.loadState!=='function')throw Error('Save-state API unavailable');if(!psx&&gm.functions?.supportsStates&&!gm.functions.supportsStates())throw Error('This core does not support save states for this ROM');if(initial){if(psx)await restorePSX(gm,initial);else await gm.loadState(initial);status(isCard(initial)?'Memory card restored; use the in-game load menu.':'Checkpoint passed to emulator; verify that the fight resumed.');}if(psx&&initial&&!isCard(initial))fullCheckpoint=true;capture=psx?()=>capturePSX(gm,()=>fullCheckpoint):async()=>{const x=asBytes(await gm.getState());if(!x?.length)throw Error('Core returned empty state');return x;};if(initial&&!isCard(initial)){const b=document.createElement('button');b.textContent='Confirm resumed game & enable autosave';b.onclick=()=>{b.remove();begin();};$('player').querySelector('.actions').append(b);status('Cloud checkpoint loaded into emulator. Confirm that the game resumed before enabling autosave.');}else{begin();if(isCard(initial))status('Cloud memory card restored. Load in-game progress; autosave enabled.');}}catch(e){blocked=true;status('Game save unavailable: '+e.message,true);}}});
+  const base='https://cdn.emulatorjs.org/4.2.3/data/';Object.assign(window,{EJS_player:'#game',EJS_core:psx?'pcsx_rearmed':'mame2003_plus',EJS_gameUrl:gameUrl,...(psx?{EJS_gameName:gameUrl.name,EJS_disableCue:true,EJS_defaultOptions:{retroarch_core:'pcsx_rearmed'},...(bios?{EJS_biosUrl:romPath(bios)}:{})}:{}),EJS_pathtodata:base,EJS_gameID:parseInt((await digest(new TextEncoder().encode(localKey))).slice(0,8),16),EJS_startOnLoaded:true,EJS_threads:psx&&threadedPSX(),EJS_disableDatabases:true,EJS_onGameStart:async()=>{try{const emulator=window.EJS_emulator;const gm=emulator?.gameManager;if(psx&&emulator?.getCore?.()!=='pcsx_rearmed')throw Error('Unexpected PlayStation core; cloud saves disabled to protect compatibility');if(!gm||typeof gm.getState!=='function'||typeof gm.loadState!=='function')throw Error('Save-state API unavailable');if(!psx&&gm.functions?.supportsStates&&!gm.functions.supportsStates())throw Error('This core does not support save states for this ROM');if(initial){if(psx)await restorePSX(gm,initial);else await gm.loadState(initial);status(isCard(initial)?'Memory card restored; use the in-game load menu.':'Checkpoint passed to emulator; verify that the fight resumed.');}if(psx&&initial&&!isCard(initial))fullCheckpoint=true;capture=psx?()=>capturePSX(gm,()=>fullCheckpoint):async()=>{const x=asBytes(await gm.getState());if(!x?.length)throw Error('Core returned empty state');return x;};if(initial&&!isCard(initial)){const b=document.createElement('button');b.textContent='Confirm resumed game & enable autosave';b.onclick=()=>{b.remove();begin();};$('player').querySelector('.actions').append(b);status('Cloud checkpoint loaded into emulator. Confirm that the game resumed before enabling autosave.');}else{begin();if(isCard(initial))status('Cloud memory card restored. Load in-game progress; autosave enabled.');}}catch(e){blocked=true;status('Game save unavailable: '+e.message,true);}}});
   // MAME ZIP keeps its basename; PSX File keeps the original CHD extension.
   await script(base+'loader.js');setTimeout(()=>{if(!ready&&!blocked)status('Emulator did not report game start. Verify the ROM/core combination in browser console.',true);},90000);
  }
@@ -159,8 +249,10 @@ if (homeReturn) {
 }
 $('leave').onclick=e=>{if(!confirm('Leave without waiting for a cloud save? Recent progress may be lost.'))e.preventDefault();};
 $('save').onclick=()=>void checkpoint(true);
-$('exit').onclick=async()=>{if(await checkpoint(true)||(!blocked&&active?.engine==='ruffle'&&!draft&&!lastHash&&confirm('This Flash game has not written a save yet. Return anyway?')))location.assign('/arcade/');};
+$('exit').onclick=async()=>{if(await checkpoint(true)||(!blocked&&active?.engine==='ruffle'&&!draft&&!lastHash&&confirm('This Flash game has not written a save yet. Return anyway?')))location.assign('/games/');};
 $('export').onclick=()=>{if(!draft?.bytes){status('No local checkpoint available.',true);return;}const url=URL.createObjectURL(new Blob([draft.bytes],{type:'application/octet-stream'})),a=document.createElement('a');a.href=url;a.download=active.id+'-checkpoint.bin';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 $('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else $('stage').requestFullscreen().catch(e=>status(e.message,true));};
 window.addEventListener('online',()=>void checkpoint());document.addEventListener('visibilitychange',()=>{if(document.hidden)void checkpoint();});window.addEventListener('pagehide',()=>{void checkpoint();});
 (async()=>{try{const s=await req('session');if(s.status===401){status('Open Reader site session expired. Reload the page to continue.',true);return;}profile=(await (await expect(s)).json()).profile;$('who').textContent='Cloud saves enabled';const data=await (await expect(await fetch('/arcade/games.json',{cache:'no-store'}))).json();const id=location.pathname.split('/')[2];if(!id||id==='index.html')showLibrary(data.games);else{const g=data.games.find(g=>g.id===id);if(!g?.ready)throw Error(g?.reason||'Game not available');await start(g);}}catch(e){status(e.message,true);}})();
+
+

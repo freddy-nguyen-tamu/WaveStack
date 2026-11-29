@@ -1,3 +1,4 @@
+
 """Independent staged arcade pages; no comic library changes."""
 import json, shutil, re
 from pathlib import Path
@@ -7,8 +8,13 @@ def stage_assets(root,stage):
     if not src.is_dir(): return
     dest=Path(stage)/'arcade'
     dest.mkdir(parents=True,exist_ok=True)
-    for name in ('index.html','arcade.css','arcade.js','games.json'):
+    for name in ('index.html','arcade.css','arcade.js','arcade_codec.js','games.json'):
         shutil.copy2(src/name,dest/name)
+    # Canonical game chooser; keep /arcade/ and all existing player routes as
+    # compatibility URLs. No game assets or save identifiers are duplicated.
+    chooser=Path(stage)/'games'
+    chooser.mkdir(parents=True,exist_ok=True)
+    shutil.copy2(src/'index.html',chooser/'index.html')
     games=json.loads((src/'games.json').read_text(encoding='utf-8'))['games']
     for game in games:
         folder=dest/game['id'];folder.mkdir(exist_ok=True)
@@ -56,14 +62,16 @@ def add_game_navigation(stage):
     bar=nav[0]
     anchors=list(re.finditer(r'<a\b[^>]*href=["\']/add-comic/["\'][^>]*>.*?</a>',bar,flags=re.S|re.I))
     if len(anchors)!=1:raise RuntimeError('Cannot locate unique Add Comic navigation link')
-    existing=[f'href="/arcade/{g}/"' in bar for g,_,_ in GAME_LINKS]
-    if any(existing):
-        if all(existing) and 'id="arcade-home-nav-style"' in html:return
-        raise RuntimeError('Partial arcade navigation already exists; refusing duplicate links')
-    links=''.join(f' <a class="arcade-home-link" href="/arcade/{g}/">{title}</a>' for g,title,_ in GAME_LINKS)
-    pos=anchors[0].end();new=bar[:pos]+links+bar[pos:]
+    # Replace only legacy game links within this navigation bar. Repeated
+    # staging is safe and preserves Add Comic, Fable, and other navigation.
+    bar_without_games=re.sub(r'[ \t]*<a\b[^>]*href=["\']/(?:arcade(?:/[^/"\']+)?|games)/["\'][^>]*>.*?</a>', '', bar, flags=re.S|re.I)
+    anchor=re.search(r'<a\b[^>]*href=["\']/add-comic/["\'][^>]*>.*?</a>',bar_without_games,flags=re.S|re.I)
+    pos=anchor.end()
+    new=bar_without_games[:pos]+' <a class="arcade-home-link" href="/games/">Games</a>'+bar_without_games[pos:]
     if html.count('</head>')!=1:raise RuntimeError('Homepage head anchor changed')
-    html=html.replace(bar,new,1).replace('</head>',NAV_CSS+'</head>',1)
+    html=html.replace(bar,new,1)
+    if 'id="arcade-home-nav-style"' not in html:
+        html=html.replace('</head>',NAV_CSS+'</head>',1)
     home.write_text(html,encoding='utf-8')
 
 
@@ -76,7 +84,7 @@ def missing_game_html(title,filename):
             '<a href="/">Open Reader</a><a id="home-return" class="arcade-home-return" href="/">Return to Open Reader homepage</a></header><main><h1>'+escape(title)+'</h1>'
             '<p>This game is not installed yet. The site administrator can add '
             '<code>'+escape(filename)+'</code> using the arcade game installer.</p>'
-            '<p><a href="/arcade/">Other games</a> · <a href="/">Comic library</a></p></main></body></html>')
+            '<p><a href="/games/">Other games</a> · <a href="/">Comic library</a></p></main></body></html>')
 
 
 # Persist disc bytes outside the tracked repository. Every deployment stages
@@ -120,3 +128,4 @@ def stage_cloudflare_discs(root,stage,games):
         print(f"ARCADE CLOUDFLARE STATIC ASSETS: {game['id']} — {len(parts)} verified parts, {game['disc']['size']/1048576:.1f} MiB",flush=True)
     if sum(1 for p in Path(stage).rglob('*') if p.is_file())>20000:
         raise RuntimeError('Cloudflare Workers Free static asset count would exceed 20,000')
+
