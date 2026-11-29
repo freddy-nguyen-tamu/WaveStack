@@ -48,6 +48,39 @@ for(const kind of ['hidden','same','equivalent']) {duplicateKind=kind;r=await ex
 duplicateKind='equivalent';tainted=true;r=await exec('script_dom_read',payload);assert.equal(r.state,'denied');assert.match(r.reason,/SecurityError/);tainted=false;
 duplicateKind='unloaded';r=await exec('script_dom_read',payload);assert.equal(r.state,'pending');assert.match(r.reason,/ambiguous/);
 slotDuplicate=false;
+// Regression: a known zero-layout placeholder is precisely the image whose
+// normal lazy loader must be activated. Never require decoded pixels to scroll.
+const normalRect=im.getBoundingClientRect, normalScroll=im.scrollIntoView;
+const normalQuery=document.querySelectorAll;
+const source=im.currentSrc;
+const unloaded=()=>{im.complete=false;im.naturalWidth=0;im.naturalHeight=0;im.currentSrc='';im.getBoundingClientRect=()=>({width:0,height:0,top:6161.625,left:0});};
+const loaded=()=>{im.complete=true;im.naturalWidth=10;im.naturalHeight=20;im.currentSrc=source;im.getBoundingClientRect=normalRect;};
+let parentScrolls=0,zeroScrolls=0,nestedScrolls=0,documentScrolls=0;
+const root={querySelectorAll:()=>[im],contains:e=>e===im};
+document.querySelectorAll=()=>[root];
+unloaded();
+const wrapper={parentElement:root,getBoundingClientRect:()=>({width:720,height:80,top:6161}),scrollIntoView:()=>{parentScrolls++;loaded();}};
+im.parentElement=wrapper;im.scrollIntoView=()=>{throw Error('zero-layout image should use wrapper');};
+r=await exec('script_dom_read',payload);assert.equal(r.state,'complete');assert.equal(parentScrolls,1);
+unloaded();im.parentElement=root;im.scrollIntoView=()=>{zeroScrolls++;loaded();};
+r=await exec('script_dom_read',payload);assert.equal(r.state,'complete');assert.equal(zeroScrolls,1);
+// A real scroll range can activate the reader even if both the slot and its
+// wrapper currently have zero layout. A positioning receipt alone is not data.
+unloaded();im.getBoundingClientRect=()=>({width:0,height:0,top:0,left:0});
+im.scrollIntoView=()=>{throw Error('no anchor');};
+const style=box.getComputedStyle;box.getComputedStyle=e=>({...style(e),overflowY:e.overflowY||'visible'});
+Object.assign(root,{overflowY:'auto',clientHeight:500,scrollHeight:5000,scrollTop:0,scrollTo:({top})=>{nestedScrolls++;root.scrollTop=top;}});
+r=await exec('script_dom_read',payload);assert.equal(r.state,'pending');assert.match(r.reason,/position=nested-reader-step/);assert.equal(r.base64,undefined);assert.equal(nestedScrolls,1);assert.equal(root.scrollTop,400);
+root.scrollTo=({top})=>{nestedScrolls++;root.scrollTop=top;loaded();};
+r=await exec('script_dom_read',payload);assert.equal(r.state,'complete');assert.equal(nestedScrolls,2);
+// Document scrolling is the last fallback when no nested reader scrolls.
+unloaded();im.getBoundingClientRect=()=>({width:0,height:0,top:0,left:0});root.overflowY='visible';
+document.scrollingElement={clientHeight:600,scrollHeight:3000,scrollTop:0,scrollTo:({top})=>{documentScrolls++;assert.equal(top,480);loaded();}};
+r=await exec('script_dom_read',payload);assert.equal(r.state,'complete');assert.equal(documentScrolls,1);
+// Hidden or unloaded content must never be accepted merely because it was positioned.
+unloaded();im.parentElement=wrapper;wrapper.scrollIntoView=()=>{parentScrolls++;};
+r=await exec('script_dom_read',payload);assert.equal(r.state,'pending');assert.equal(r.base64,undefined);assert.match(r.reason,/position=slot-ancestor/);
+loaded();im.parentElement=undefined;im.scrollIntoView=normalScroll;document.querySelectorAll=normalQuery;delete document.scrollingElement;box.getComputedStyle=style;
 r=await exec('script_dom_read',payload);assert.equal(r.state,'complete');
 im.tagName='DIV';r=await exec('script_dom_read',payload);assert.equal(r.state,'unavailable');assert.match(r.reason,/"tag":"DIV"/);im.tagName='IMG';
 im.closest=()=>({});r=await exec('script_dom_read',payload);assert.equal(r.state,'unavailable');assert.match(r.reason,/"invalidAncestor":true/);im.closest=()=>null;

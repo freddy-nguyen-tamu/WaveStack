@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Authorized comic archive -> isolated GitHub Git repositories -> Cloudflare Pages.
 
@@ -3794,12 +3795,17 @@ def build_parser():
     a.add_argument("--open-reader-url", type=str,
                    help="Adopt an existing owned open-reader Worker URL after verifying its archived registry")
     a.add_argument("--authorized", action="store_true", help="Confirm permission to download and publicly republish")
+    a.add_argument("--require-complete", action="store_true",
+                   help="Return failure unless this run verifies the entire current comic publication (sequential queue)")
     a.add_argument("--max-chapters", type=int, default=1000)
     return a
 
 
 def main():
     args = build_parser().parse_args()
+    if args.require_complete and (not args.resume or args.skip_open_reader_sync or
+                                  args.open_reader_update_scope == 'site'):
+        raise SystemExit('--require-complete requires a complete resume and publication workflow')
     if args.repair_reader_readmes and sys.argv[1:] != ["--repair-reader-readmes"]:
         raise SystemExit("--repair-reader-readmes must be used alone")
     # Keep the existing Webtoon archive exactly where older versions stored it.
@@ -4001,9 +4007,15 @@ def main():
         elif args.shutdown_on_complete:
             print('Shutdown suppressed: publication incomplete or current comic absent from '
                   'verified shared library; no shutdown was requested.', flush=True)
+        if args.require_complete and not completed:
+            # An ordinary successful return with incomplete publication must
+            # never advance a sequential archive queue. The existing supervisor
+            # retries this comic from its durable checkpoint.
+            raise RuntimeError('QUEUE_COMPLETION_PENDING: current comic has not passed the full publication gate')
     finally:
         status(db)
 
 
 if __name__ == "__main__":
     main()
+

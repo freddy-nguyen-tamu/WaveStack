@@ -11,7 +11,13 @@ const blank=(title='')=>({title,author:'',description:'',language:'',status:''})
 const escLabel=f=>f.name.replace(/\.[^.]+$/,'');
 const isPDF=f=>f.type==='application/pdf'||/\.pdf$/i.test(f.name);
 const cmp=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
-const sortFiles=()=>files.sort((a,b)=>cmp.compare(a.name,b.name));
+const orderKey='open-reader-import-order-v1';
+let selectionOrder='picker';try{selectionOrder=localStorage.getItem(orderKey)||'picker'}catch{}
+if(!['picker','name','date-asc','date-desc'].includes(selectionOrder))selectionOrder='picker';
+const sortBy=(list,mode)=>{if(mode==='name')list.sort((a,b)=>cmp.compare(a.name,b.name));else if(mode==='date-asc')list.sort((a,b)=>(a.lastModified||0)-(b.lastModified||0));else if(mode==='date-desc')list.sort((a,b)=>(b.lastModified||0)-(a.lastModified||0));return list;};
+const sortFiles=()=>sortBy(files,'name');
+const newBatch=incoming=>sortBy(Array.from(incoming),selectionOrder);
+const setOrder=mode=>{selectionOrder=mode;try{localStorage.setItem(orderKey,mode)}catch{}$('selection-order').value=mode;sortBy(files,mode);renderFiles();};
 function node(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e;}
 function button(text,action,disabled=false,danger=false){const b=node('button','action secondary'+(danger?' danger':''),text);b.type='button';b.disabled=disabled||busy;b.onclick=action;return b;}
 function notice(text,kind=''){const n=$('notice');n.textContent=text;n.className='import-notice'+(kind?' '+kind:'');}
@@ -20,7 +26,7 @@ function setBusy(value){busy=value;for(const e of document.querySelectorAll('.ma
 async function api(path,method='GET',body){const opts={method,credentials:'same-origin',cache:'no-store'};if(body!==undefined){opts.headers={'Content-Type':'application/json'};opts.body=JSON.stringify(body);}const r=await fetch(path,opts);let data;try{data=await r.json();}catch{throw Error('HTTP '+r.status+' — invalid server response');}if(!r.ok)throw Error(data.error||'HTTP '+r.status);return data;}
 function objectUrl(blob){const u=URL.createObjectURL(blob);urls.add(u);return u;}
 function freeUrls(){for(const u of urls)URL.revokeObjectURL(u);urls.clear();}
-function addFiles(incoming){if(busy)return;files.push(...incoming);sortFiles();renderFiles();}
+function addFiles(incoming){if(busy)return;files.push(...newBatch(incoming));renderFiles();}
 function move(array,i,j){if(j<0||j>=array.length)return;const [x]=array.splice(i,1);array.splice(j,0,x);}
 function renderFiles(){const root=$('file-list');root.replaceChildren();files.forEach((f,i)=>{const row=node('div','import-row'),label=node('div','row-label');label.append(node('strong','',`${i+1}. ${f.name}`),node('small','',`${isPDF(f)?'PDF':'Image'} · ${(f.size/1048576).toFixed(2)} MiB`));const actions=node('div','mini-actions');actions.append(button('↑',()=>{move(files,i,i-1);renderFiles()},i===0),button('↓',()=>{move(files,i,i+1);renderFiles()},i===files.length-1),button('Remove',()=>{files.splice(i,1);renderFiles()}));row.append(label,actions);root.append(row);});if(!files.length)root.append(node('p','meta','No files selected.'));$('prepare').disabled=busy||!storageReady||!files.length;}
 function input(label,value,onChange,{area=false,max=240,type='text'}={}){const l=node('label','',label),e=node(area?'textarea':'input');if(!area)e.type=type;e.value=value||'';e.maxLength=max;e.disabled=busy;e.oninput=()=>onChange(e.value);l.append(e);return l;}
@@ -73,8 +79,9 @@ async function pollStatus(){if(!local)return;clearTimeout(pollTimer);try{const s
  const show=s.job&&!s.finished||s.running||s.finished;$('local-job').hidden=!show;$('job-meter').max=Math.max(1,s.total);$('job-meter').value=s.done;$('job-text').textContent=`${s.done}/${s.total} pages · ${s.message}`+(s.wake?` · resume at ${new Date(s.wake*1000).toLocaleString()}`:'');
  if(s.running){if(!busy)setBusy(true);pollTimer=setTimeout(pollStatus,1500);}else{const wasBusy=busy;if(busy)setBusy(false);if(s.finished&&wasBusy){await refresh();notice('Local upload completed and published.','success');}if(s.job&&!s.finished)notice(s.message+' — Resume unfinished upload when ready.','error');}
  }catch(e){notice('Local progress unavailable: '+e.message,'error');pollTimer=setTimeout(pollStatus,3000);}}
-async function pick(){if(!local||busy)return;setBusy(true);try{const result=await api('/local/pick','POST',{});files.push(...result.files);sortFiles();notice('Files selected locally. No source bytes uploaded.');}catch(e){notice(e.message,'error');}finally{setBusy(false);}}
-$('pick-files').onclick=pick;$('sort').onclick=()=>{sortFiles();renderFiles()};$('clear-files').onclick=()=>{files=[];renderFiles()};$('prepare').onclick=prepare;$('save').onclick=save;$('cancel').onclick=()=>discard();$('new').onclick=()=>{if(!local){location.href='http://127.0.0.1:18766/add-comic/';return;}if(discard()){files=[];renderFiles();$('input-section').scrollIntoView({block:'start'});}};$('refresh').onclick=refresh;
+async function pick(){if(!local||busy)return;setBusy(true);try{const result=await api('/local/pick','POST',{});files.push(...newBatch(result.files));notice('Files selected locally. No source bytes uploaded.');}catch(e){notice(e.message,'error');}finally{setBusy(false);}}
+$('pick-files').onclick=pick;$('selection-order').value=selectionOrder;$('selection-order').onchange=e=>setOrder(e.target.value);$('sort').onclick=()=>setOrder('name');$('sort-date-asc').onclick=()=>setOrder('date-asc');$('sort-date-desc').onclick=()=>setOrder('date-desc');$('clear-files').onclick=()=>{files=[];renderFiles()};$('prepare').onclick=prepare;$('save').onclick=save;$('cancel').onclick=()=>discard();$('new').onclick=()=>{if(!local){location.href='http://127.0.0.1:18766/add-comic/';return;}if(discard()){files=[];renderFiles();$('input-section').scrollIntoView({block:'start'});}};$('refresh').onclick=refresh;
 $('input-section').hidden=!local;$('local-help').hidden=local;$('local-job').hidden=true;$('resume-job').onclick=async()=>{try{await api('/local/resume','POST',{});await pollStatus();}catch(e){notice(e.message,'error');}};
 window.addEventListener('beforeunload',e=>{if(works.length){e.preventDefault();e.returnValue='';}});
 await refresh();if(local)await pollStatus();const query=new URLSearchParams(location.search).get('edit');if(query&&/^import-[a-f0-9]{32}$/.test(query)&&!busy)await edit(query);
+

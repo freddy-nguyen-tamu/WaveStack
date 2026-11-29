@@ -1,5 +1,4 @@
-
-"""MangaFire native paginated English chapter catalog and virtualized reader."""
+"""Toonily native reader adapter with an ordered, independent series queue."""
 from __future__ import annotations
 # === PERMANENT ADAPTER CONTRACT: KEEP THIS COMMENT IN EVERY FUTURE ADAPTER ===
 # When adapting a new website, change only site_specific/site_adapter.py.
@@ -86,259 +85,307 @@ from __future__ import annotations
 # all-sites grants, broaden source navigation, disable CORS or fetch unknown URLs.
 # === END PERMANENT ADAPTER CONTRACT ===
 
-
+# Each queue member retains the exact identity used by its individual patch.
+# The launcher selects a member in a fresh process; no source files are swapped.
+import os
+_SERIES = {
+    'love-parameter': ('Love Parameter', 'love-parameter-aeb8a349', 'chapter-1/'),
+    'refrain-love': ('Refrain Love', 'refrain-love-74e74ba2', 'chapter-1/'),
+    'sweet-guy': ('Sweet Guy', 'sweet-guy-ccbdcdd8', 'chapter-0/'),
+}
+SERIES_QUEUE = tuple((key, item[0]) for key, item in _SERIES.items())
+_SELECTED = os.environ.get('COMIC_ARCHIVER_QUEUE_ITEM') or SERIES_QUEUE[0][0]
+if _SELECTED not in _SERIES:
+    raise ValueError('Unknown series queue member: '+_SELECTED)
+_SERIES_TITLE, _SERIES_ROUTE, _SEED = _SERIES[_SELECTED]
+SOURCE_NAME = 'toonily-'+_SELECTED
+SERIES_SLUG_HINT = _SELECTED
 import re
 import time
 from decimal import Decimal
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 
-SOURCE_BROWSER_TRANSPORT='extension'
-SOURCE_NAME='mangafire-mato-seihei-no-slave'
-STATE_STORAGE_MODE='scoped'
-TITLE_ADAPTER_VERSION='mangafire-native-modal-v1'
-_SERIES_TITLE='Mato Seihei no Slave'
-SERIES_SLUG_HINT='mato-seihei-no-slave'
-_SITE='https://mangafire.to'
-_PATH='/title/pj5p9-mato-seihei-no-slave/chapter/'
-DEFAULT_START_URL=_SITE+_PATH+'6158040'
-ALLOWED_HOSTS=('mangafire.to',)
-# Both families are visible in the supplied captures, with different edge hosts.
-BRIDGE_IMAGE_HOSTS=('*.mfcdn1.xyz','*.mfcdn3.xyz')
-EXTENSION_MATCHES=(_SITE+_PATH+'*',)
-TITLE_SELECTORS=()
-CHAPTER_LIST_SELECTORS=()
-NEXT_NAV_SELECTORS=()
-PREV_NAV_SELECTORS=()
-CHAPTER_MENU_SELECTORS=('button[aria-label="Chapters"]',)
-READER_SELECTORS=('.reader__paged',)
-PAGE_TOTAL_SELECTORS=('.reader-progress[aria-valuemax]',)
-IMAGE_ATTRIBUTES=('src',)
-IMAGE_PLACEHOLDER_URL_MARKERS=()
-SOURCE_CONFIRMED_MISSING_PANELS={}
-_MENU='.reader-modal__panel.reader-chapters'
-_ROWS=_MENU+' .reader-chapters__list > button.reader-chapters__item'
-_PAGER=_MENU+' .npager__num[aria-current="page"]'
+SOURCE_BROWSER_TRANSPORT = 'extension'
+STATE_STORAGE_MODE = 'scoped'
+TITLE_ADAPTER_VERSION = 'toonily-native-options-ordered-dom-v1'
+ALLOWED_HOSTS = ('toonily.com',)
+# Optional eager capture for the observed host; ordered-dom supports other
+# already-delivered HTTPS origins without requiring additional CDN entries.
+BRIDGE_IMAGE_HOSTS = ('data.tnlycdn.com',)
+_BASE = 'https://toonily.com/serie/' + _SERIES_ROUTE + '/'
+DEFAULT_START_URL = _BASE + _SEED
+# One generated extension covers the three explicit series routes. The Python
+# adapter still accepts only the currently selected series/chapter.
+EXTENSION_MATCHES = tuple('https://toonily.com/serie/'+row[1]+'/*' for row in _SERIES.values())
+TITLE_SELECTORS = ('#chapter-heading',)
+CHAPTER_LIST_SELECTORS = ()  # Native menu entries are DIVs, not anchors.
+NEXT_NAV_SELECTORS = ('a.next_page[href]',)
+PREV_NAV_SELECTORS = ('a.prev_page[href]',)
+CHAPTER_MENU_SELECTORS = ('#manga-reading-nav-head .chapter-trigger',)
+READER_SELECTORS = ('.reading-content',)
+PAGE_TOTAL_SELECTORS = ('.reading-content .page-break > img.wp-manga-chapter-img',)
+IMAGE_ATTRIBUTES = ('data-src','data-original','data-lazy-src','src')
+IMAGE_PLACEHOLDER_URL_MARKERS = ('/wp-content/assets/999.png',)
+SOURCE_CONFIRMED_MISSING_PANELS = {}
+# A captured minimum is only a catalog completeness check, not an archive hint.
+_CAPTURED_MINIMUM = 126 if _SERIES_ROUTE == 'love-parameter-aeb8a349' else None
+_ROOT = '.reading-content'
+_IMAGES = '.page-break > img.wp-manga-chapter-img'
+_LABEL = re.compile(r'^Chapter\s+(\d+(?:\.\d+)?)(?=$|[\s:–—-])',re.I)
+_NUMERIC_ROUTE = re.compile(r'chapter-(\d+(?:[.-]\d+)?)')
+_SPECIAL_ROUTE = re.compile(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*')
 
-def _chapter_url(url):
-    p=urlsplit(str(url))
-    if p.scheme=='https' and p.netloc=='mangafire.to' and not p.query and re.fullmatch(re.escape(_PATH)+r'\d+/?',p.path):
-        return _SITE+p.path.rstrip('/')
-    return None
+
+def _number(label):
+    m = _LABEL.match(str(label).strip())
+    if not m:
+        raise RuntimeError('Unrecognized native chapter label: '+str(label))
+    return format(Decimal(m.group(1)).normalize(),'f')
+
+
+def _chapter_url(raw, base=None):
+    p = urlsplit(urljoin(base or _BASE,str(raw or '')))
+    # One native route segment only. Special entries are admitted by the
+    # catalog's matching data-value and label, not by guessing chapter URLs.
+    prefix='/serie/'+_SERIES_ROUTE+'/'
+    if p.scheme!='https' or p.netloc!='toonily.com' or p.query or p.fragment or not p.path.startswith(prefix):
+        return None
+    route=p.path[len(prefix):].removesuffix('/')
+    if not _NUMERIC_ROUTE.fullmatch(route) and (not _SPECIAL_ROUTE.fullmatch(route) or route.startswith('chapter-') or len(route)>45):
+        return None
+    return 'https://toonily.com'+prefix+route+'/'
+
+
+def _route_number(url):
+    route=url.rstrip('/').rsplit('/',1)[1]
+    m=_NUMERIC_ROUTE.fullmatch(route)
+    return format(Decimal(m.group(1).replace('-','.')).normalize(),'f') if m else route
+
 
 def series_slug_from_url(url):
     return SERIES_SLUG_HINT if _chapter_url(url) else None
 
+
 def chapter_identity(anchor,url,label):
-    if not _chapter_url(url): raise ValueError('Unexpected chapter URL')
-    match=re.match(r'(?:Ch\.|Chapter)\s*(\d+(?:\.\d+)?)(?:\s|$)',str(label),re.I)
-    if not match: raise ValueError('Native chapter number must come from catalog, not opaque route')
-    return _number('Ch. '+match.group(1))
+    canonical = _chapter_url(url)
+    if not canonical:
+        raise RuntimeError('Outside selected Toonily series')
+    ident = _route_number(canonical)
+    if _LABEL.match(str(label or '')) and _number(label)!=ident:
+        raise RuntimeError('Native chapter number disagrees with route')
+    return ident
 
-def _number(value):
-    m=re.fullmatch(r'(?:Ch\.|Chapter)\s*(\d+(?:\.\d+)?)',value.strip(),re.I)
-    if not m: raise RuntimeError('Unrecognized native chapter number: '+value)
-    return format(Decimal(m.group(1)).normalize(),'f')
 
-def _current(soup):
-    pill=soup.select_one('.reader__pill-ch')
-    if not pill: raise RuntimeError('Native chapter identity absent')
-    m=re.fullmatch(r'Ch\.\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)',pill.get_text(' ',strip=True))
-    if not m: raise RuntimeError('Unexpected chapter indicator')
-    return _number('Ch. '+m.group(1)),_number('Ch. '+m.group(2))
+def _native_row(row,current):
+    raw_url=str(row.get('data-redirect') or '').strip()
+    url=_chapter_url(raw_url,current) if raw_url else None
+    label=row.get_text(' ',strip=True)
+    val=str(row.get('data-value','')).strip()
+    route=url.rstrip('/').rsplit('/',1)[1] if url else ''
+    # Non-numbered entries must have the native value and exact route, with a
+    # nonempty native title. Keep the same-series and identity checks strict.
+    if not url or not label or (val and val!=route):
+        raise RuntimeError(f'Invalid native catalog row: value={val!r}, label={label!r}, route={route!r}')
+    if _NUMERIC_ROUTE.fullmatch(route):
+        if not _LABEL.match(label):
+            raise RuntimeError(f'Numeric native route has invalid label: {route!r}, {label!r}')
+    elif val!=route or _LABEL.match(label):
+        raise RuntimeError(f'Invalid named native catalog entry: {route!r}, {label!r}')
+    return chapter_identity(None,url,label),url,label
+
+
+def _native_order(entries):
+    # The menus have an explicit display order. Infer its direction from
+    # numeric neighbors, then retain named entries at their native positions.
+    # No synthetic chapter numbers or guessed placement for special chapters.
+    ids=list(entries)
+    numeric=[Decimal(k) for k in ids if re.fullmatch(r'\d+(?:\.\d+)?',k)]
+    if len(numeric)>1:
+        asc=all(a<b for a,b in zip(numeric,numeric[1:]))
+        desc=all(a>b for a,b in zip(numeric,numeric[1:]))
+        if not (asc or desc):
+            if len(numeric)==len(ids):
+                return sorted(entries.items(),key=lambda kv:Decimal(kv[0]))
+            raise RuntimeError('Cannot establish named chapter order from inconsistent native menu')
+        if desc: ids.reverse()
+    elif len(ids)>1:
+        # Toonily native menus are newest first (observed header and footer).
+        ids.reverse()
+    return [(k,entries[k]) for k in ids]
+
+
+def _canonical(soup):
+    nodes=soup.select('link[rel="canonical"]')
+    if len(nodes)!=1:
+        return None
+    return _chapter_url(nodes[0].get('href'))
+
 
 def title_from_html(soup):
-    if soup.select_one('.reader__pill-ch') and soup.title and soup.title.get_text(strip=True).startswith(_SERIES_TITLE+' - Chapter '):
+    current = _canonical(soup)
+    h = soup.select_one('#chapter-heading')
+    if not current or not h:
+        return None
+    heading=h.get_text(' ',strip=True)
+    if heading.casefold().startswith((_SERIES_TITLE+' Chapter ').casefold()):
         return _SERIES_TITLE
+    # Native breadcrumb links independently establish title and series.
+    for a in soup.select('#manga-reading-nav-head .breadcrumb a[href]'):
+        if urljoin(_BASE,a['href']).rstrip('/')==_BASE.rstrip('/') and a.get_text(' ',strip=True).casefold()==_SERIES_TITLE.casefold():
+            return _SERIES_TITLE
     return None
 
-def chapter_title_from_html(soup,fallback):
-    # The catalog label is authoritative; retain it even if a reader end
-    # subtitle is missing or its generic title differs.
-    return fallback
 
-def chapter_title_from_anchor(anchor,fallback): return fallback
-def title_catalog_url(saved_url): return DEFAULT_START_URL
-def native_chapter_titles_from_catalog(raw_html,page_url): return {}
-def accept_catalog_title(chapter_id,title): return False
+def _native_catalog(raw_html,page_url):
+    soup=BeautifulSoup(raw_html,'html.parser')
+    current=_chapter_url(page_url)
+    if not current or _canonical(soup)!=current or title_from_html(soup)!=_SERIES_TITLE:
+        raise RuntimeError('Wrong series or chapter document during catalog discovery')
+    menus=[]
+    for nav in ('#manga-reading-nav-head','#manga-reading-nav-foot'):
+        rows=soup.select(nav+' .chapter-options .chapter-option[data-redirect]')
+        if not rows:
+            continue
+        entries={}; selected=[]
+        for r in rows:
+            number,url,label=_native_row(r,current)
+            entry=(url,label)
+            if number in entries and entries[number]!=entry:
+                raise RuntimeError('Conflicting native chapter releases: '+number)
+            entries[number]=entry
+            if 'selected' in r.get('class',[]): selected.append(url)
+        if selected and selected!=[current]:
+            raise RuntimeError('Native catalog selected chapter differs from document')
+        menus.append(_native_order(entries))
+    if not menus:
+        raise RuntimeError('Native chapter menu not populated')
+    if any(m!=menus[0] for m in menus[1:]):
+        raise RuntimeError('Header and footer chapter catalogs disagree')
+    ordered=menus[0]
+    entries=dict(ordered)
+    if current not in {u for u,_ in entries.values()}:
+        raise RuntimeError('Current chapter missing from native catalog')
+    if _CAPTURED_MINIMUM and not all(str(n) in entries for n in range(1,_CAPTURED_MINIMUM+1)):
+        raise RuntimeError('Live native menu omits chapters verified in supplied capture')
+    # Verify native next/previous links agree with the sorted catalog when present.
+    urls=[row[1][0] for row in ordered]; ix=urls.index(current)
+    for sel,j in ((NEXT_NAV_SELECTORS[0],ix+1),(PREV_NAV_SELECTORS[0],ix-1)):
+        links={_chapter_url(a.get('href'),current) for a in soup.select(sel)}
+        if links and (not 0<=j<len(urls) or links!={urls[j]}):
+            raise RuntimeError('Native navigation disagrees with chapter menu')
+    return [(n,url,label) for n,(url,label) in ordered]
 
-def _soup(page):
-    return BeautifulSoup(page.content(),'html.parser')
 
-def _wait(page, predicate, seconds=25):
-    end=time.monotonic()+seconds
-    while True:
-        s=_soup(page)
-        result=predicate(s)
-        if result is not None and result is not False: return result
-        if time.monotonic()>=end: raise RuntimeError('Native reader UI did not reach the requested state')
-        time.sleep(.25)
+def custom_chapters(raw_html,page_url,chapter_class):
+    return [chapter_class(n,label,url) for n,url,label in _native_catalog(raw_html,page_url)]
 
-def _click(page,selector,text=None,navigate=False):
-    if not _chapter_url(page.url): raise RuntimeError('Outside source chapter scope')
-    r=page.context.bridge.rpc('catalog_navigate_button' if navigate else 'catalog_button',
-        {'url':page.url,'selector':selector,'text':text},timeout=30)
-    if r.get('clicked') is not True: raise RuntimeError('Native button click not confirmed')
-
-def _modal(page):
-    s=_soup(page)
-    if not s.select_one(_MENU):
-        _click(page,'button[aria-label="Chapters"]')
-    def ready(s):
-        if not s.select_one(_MENU) or not s.select(_ROWS): return None
-        tab=s.select_one(_MENU+' .reader-chapters__tab.is-active')
-        if not tab or tab.get_text(strip=True)!='Chapters':
-            raise RuntimeError('Native chapter menu is not on Chapters tab')
-        filters={b.select_one('.select__label').get_text(strip=True):b.select_one('.select__value').get_text(' ',strip=True)
-                 for b in s.select(_MENU+' button.select') if b.select_one('.select__label') and b.select_one('.select__value')}
-        if 'English' not in filters.get('Lang','') or filters.get('Type')!='All':
-            raise RuntimeError('Native catalog must use English and All release types')
-        sort=s.select_one(_MENU+' .segment__btn--active')
-        if not sort or sort.get_text(strip=True)!='Chapter ↓':
-            raise RuntimeError('Native menu must use chapter sorting')
-        search=s.select_one(_MENU+' input[type="number"]')
-        if search and search.get('value',''): raise RuntimeError('Native menu has an active search')
-        return s
-    return _wait(page,ready)
-
-def _rows(s):
-    out=[]
-    for i,b in enumerate(s.select(_ROWS),1):
-        n=b.select_one('.reader-chapters__num')
-        name=b.select_one('.reader-chapters__name')
-        flag=b.select_one('.reader-chapters__flag')
-        if not n or not flag or flag.get_text(strip=True)!='🇬🇧':
-            raise RuntimeError('Unexpected native catalog row')
-        number=_number(n.get_text(' ',strip=True))
-        title=name.get_text(' ',strip=True) if name else ''
-        official=bool(b.select_one('.reader-chapters__badge[title="Official"]'))
-        out.append((number,title,official,i))
-    if not out: raise RuntimeError('Empty native chapter catalog page')
-    return out
-
-def _pager(s):
-    b=s.select_one(_PAGER)
-    return int(b.get_text(strip=True)) if b else 1
-
-def _turn_menu(page,s,target):
-    # Native pager controls; never infer opaque chapter IDs or URLs.
-    while _pager(s)!=target:
-        current=_pager(s)
-        choice=next((b for b in s.select(_MENU+' .npager__num') if b.get_text(strip=True)==str(target)),None)
-        if choice:
-            _click(page,_MENU+' button.npager__num',str(target))
-            expected=target
-        else:
-            direction='Next page' if target>current else 'Previous page'
-            selector=_MENU+' button[aria-label="'+direction+'"]'
-            if not s.select_one(selector): raise RuntimeError('Native catalog pagination ended unexpectedly')
-            _click(page,selector)
-            expected=current+(1 if target>current else -1)
-        old_rows=_rows(s)
-        s=_wait(page,lambda z:z if z.select(_ROWS) and _pager(z)==expected and _rows(z)!=old_rows else None)
-    return s
 
 def custom_browser_chapters(context,seed_url,seed_html,chapter_class,visit):
-    page=context.new_page()
-    # The managed reader is already open. The engine passed its rendered HTML.
-    if not _chapter_url(page.url): visit(page,seed_url)
-    seed=_soup(page); _,last_number=_current(seed)
-    s=_turn_menu(page,_modal(page),1)
-    catalog=[]; seen_pages=set()
-    while True:
-        p=_pager(s)
-        if p in seen_pages or len(seen_pages)>=1000: raise RuntimeError('Native pagination loop')
-        seen_pages.add(p)
-        rows=_rows(s)
-        catalog.extend((n,t,o,p,i) for n,t,o,i in rows)
-        print('NATIVE_MENU_PAGE page='+str(p)+' rows='+str(len(rows)),flush=True)
-        next_button=s.select_one(_MENU+' button[aria-label="Next page"]')
-        # The captured final page has no next button. Some readers omit the
-        # arrow but expose a next numbered button; support either native control.
-        next_num=any(b.get_text(strip=True)==str(p+1) for b in s.select(_MENU+' .npager__num'))
-        if not next_num and (not next_button or next_button.has_attr('disabled')):
-            visible_pages=[int(b.get_text(strip=True)) for b in s.select(_MENU+' .npager__num') if b.get_text(strip=True).isdigit()]
-            if visible_pages and max(visible_pages)>p: raise RuntimeError('Native pager skipped a page')
-            break
-        s=_turn_menu(page,s,p+1)
-    # One logical English chapter per native number; prefer official variants.
-    chosen={}
-    for r in catalog:
-        n,t,o,_,_=r
-        if n not in chosen or (o and not chosen[n][2]): chosen[n]=r
-    ordered=sorted(chosen.values(),key=lambda r:Decimal(r[0]))
-    if not ordered or ordered[0][0]!='0' or ordered[-1][0]!=last_number:
-        raise RuntimeError('Native menu boundaries disagree with reader indicator')
-    # Preserve fractional chapters. Do not invent absent integers.
-    print(f'NATIVE_MENU_COMPLETE pages={len(seen_pages)} entries={len(catalog)} logical_chapters={len(ordered)}',flush=True)
-    result=[]; urls=set()
-    for number,title,official,p,i in ordered:
-        s=_turn_menu(page,_modal(page),p)
-        rows=_rows(s)
-        if i>len(rows) or rows[i-1]!=(number,title,official,i):
-            raise RuntimeError('Native catalog changed during navigation; no guessed URL')
-        selector=_MENU+' .reader-chapters__list > button.reader-chapters__item:nth-child('+str(i)+')'
-        _click(page,selector,navigate=True)
-        def destination(z):
-            try: actual,_=_current(z)
-            except RuntimeError: return None
-            url=_chapter_url(page.url)
-            if actual!=number or not url or not z.select_one('.reader-progress') or z.select_one(_MENU): return None
-            # A currently selected chapter may legitimately retain its URL.
-            return url
-        url=_wait(page,destination)
-        if url in urls: raise RuntimeError('Native navigation returned duplicate chapter URL')
-        urls.add(url)
-        label='Chapter '+number+(' - '+title if title else '')
-        result.append(chapter_class(chapter_identity(None,url,label),label,url))
-        print(f'NATIVE_CHAPTER_RESOLVED {len(result)}/{len(ordered)} {label} {url}',flush=True)
-    return result
+    try:
+        chapters=custom_chapters(seed_html,seed_url,chapter_class)
+    except RuntimeError as initial_error:
+        # Some lazy menus hydrate after native interaction. No guessed routes.
+        page=context.new_page()
+        try:
+            visit(page,seed_url)
+            deadline=time.monotonic()+20
+            clicked=False
+            while True:
+                raw=page.content()
+                try:
+                    chapters=custom_chapters(raw,page.url,chapter_class)
+                    break
+                except RuntimeError as error:
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError('Native catalog unavailable: '+str(error)) from initial_error
+                    if not clicked and not BeautifulSoup(raw,'html.parser').select('.chapter-options .chapter-option[data-redirect]'):
+                        # Exact visible native button; no arbitrary page scripts.
+                        try:
+                            page.context.bridge.rpc('catalog_button',{'url':page.url,'selector':CHAPTER_MENU_SELECTORS[0],'text':None},timeout=10)
+                        except Exception:
+                            # No blind repeated clicks; allow normal hydration.
+                            pass
+                        clicked=True
+                    time.sleep(.3)
+        finally:
+            page.close()
+    print(f'NATIVE_MENU_COMPLETE logical_chapters={len(chapters)} series={_SERIES_TITLE}',flush=True)
+    return chapters
 
-def _slots(s):
-    progress=s.select_one('.reader-progress[role="progressbar"][aria-valuemax]')
-    if not progress: raise RuntimeError('Missing native reader progress')
-    total=int(progress['aria-valuemax'])
-    labels=[b.get('aria-label') for b in progress.select('button.reader-progress__seg')]
-    if total<1 or total>2000 or labels!=['Page '+str(i) for i in range(1,total+1)]:
-        raise RuntimeError('Incomplete native page-control catalog')
-    return range(1,total+1)
+
+def chapter_title_from_anchor(anchor,fallback): return fallback
+
+def chapter_title_from_html(soup,fallback):
+    # Use native selected row for richer title if available. Do not replace a
+    # previously discovered subtitle with a generic chapter heading.
+    url=_canonical(soup)
+    if url:
+        for row in soup.select('#manga-reading-nav-head .chapter-option.selected[data-redirect]'):
+            try: ident, target, label=_native_row(row,url)
+            except RuntimeError: continue
+            if target==url and ident==_route_number(url):
+                if len(label)>len(fallback): return label
+    return fallback
+
+
+def title_catalog_url(saved_url): return DEFAULT_START_URL
+
+def native_chapter_titles_from_catalog(raw_html,page_url):
+    return {n:label for n,_,label in _native_catalog(raw_html,page_url)}
+
+
+def accept_catalog_title(chapter_id,title):
+    ident=str(chapter_id)
+    if _LABEL.match(str(title)):
+        return _number(title)==ident
+    return bool(_SPECIAL_ROUTE.fullmatch(ident) and not ident.startswith('chapter-') and str(title).strip())
+
+
+def _slots(soup):
+    roots=soup.select(_ROOT)
+    if len(roots)!=1:
+        raise RuntimeError('Expected one native reader container')
+    images=roots[0].select(_IMAGES)
+    ids=[im.get('id','') for im in images]
+    if not ids or any(not re.fullmatch(r'image-\d+',x) for x in ids):
+        raise RuntimeError('Missing native reader image IDs')
+    nums=[int(x[6:]) for x in ids]
+    if nums[0] not in (0,1) or nums!=list(range(nums[0],nums[0]+len(nums))) or len(ids)!=len(set(ids)):
+        raise RuntimeError('Native reader image IDs are incomplete or out of order')
+    return ids
+
 
 def after_chapter_visit(page,page_url):
-    def ready(s):
-        if _chapter_url(page.url)!=_chapter_url(page_url) or not s.select_one('.reader__paged'): return None
-        try: _slots(s); return True
-        except (RuntimeError,ValueError): return None
-    _wait(page,ready)
+    soup=BeautifulSoup(page.content(),'html.parser')
+    expected=_chapter_url(page_url)
+    if not expected or _chapter_url(page.url)!=expected or _canonical(soup)!=expected or title_from_html(soup)!=_SERIES_TITLE:
+        raise RuntimeError('Reader redirected away from expected series/chapter')
+    if not _NUMERIC_ROUTE.fullmatch(expected.rstrip('/').rsplit('/',1)[1]):
+        if expected not in {u for _,u,_ in _native_catalog(str(soup),page_url)}:
+            raise RuntimeError('Named reader entry not confirmed by native catalog')
+    _slots(soup)
 
-def prepare_ordered_dom_slot(page,chapter_url,ordinal):
-    # A virtualized carousel only mounts nearby pages. Use native progress
-    # buttons instead of scrolling an image that does not yet exist.
-    s=_soup(page)
-    if _chapter_url(page.url)!=_chapter_url(chapter_url): raise RuntimeError('Wrong native reader')
-    if ordinal not in _slots(s): raise RuntimeError('Invalid page ordinal')
-    # Always choose the requested page on native carousel, unless its active
-    # spread already contains it. Do not click again if already on target.
-    active=s.select_one('.reader__paged .swiper-slide-active img.reader-img[alt="page '+str(ordinal)+'"]')
-    if not active:
-        _click(page,'.reader-progress button.reader-progress__seg[aria-label="Page '+str(ordinal)+'"]')
-    _wait(page,lambda z: True if z.select_one('.reader__paged .swiper-slide-active img.reader-img[alt="page '+str(ordinal)+'"]') else None,seconds=20)
 
 CHAPTER_DOWNLOAD_TRANSPORT='ordered-dom'
-CHAPTER_DOWNLOAD_JS=r"""(() => {
- const url=location.href;
- const progress=document.querySelector('.reader-progress[role="progressbar"][aria-valuemax]');
- const root=document.querySelector('.reader__paged');
- if(!progress||!root) throw Error('Missing native reader controls');
- const total=Number(progress.getAttribute('aria-valuemax'));
- const controls=[...progress.querySelectorAll('button.reader-progress__seg')];
- if(!Number.isInteger(total)||total<1||total>2000||controls.length!==total||
-    controls.some((b,i)=>b.getAttribute('aria-label')!=='Page '+(i+1))) throw Error('Incomplete native page controls');
- const items=controls.map((_,i)=>{const n=String(i+1);return {key:n,order:i+1,url:url+'#reader-page-'+n,
- filename:n.padStart(4,'0')+'.png',selector:'.swiper-slide-active img.reader-img[alt="page '+n+'"]'};});
- return {url,items,total,loaded:[...root.querySelectorAll('img.reader-img')].filter(im=>im.complete&&im.naturalWidth>0&&im.naturalHeight>0).length};
-})()"""
+CHAPTER_DOWNLOAD_JS=r'''(() => {
+ const canonical=document.querySelector('link[rel="canonical"]');
+ const roots=[...document.querySelectorAll('.reading-content')];
+ if(!canonical||roots.length!==1)throw Error('Missing native reader');
+ const url=canonical.href;
+ const images=[...roots[0].querySelectorAll('.page-break > img.wp-manga-chapter-img')];
+ const ids=images.map(im=>im.id);
+ if(!ids.length||ids.some(id=>!/^image-\d+$/.test(id)))throw Error('Missing native reader image IDs');
+ const nums=ids.map(id=>Number(id.slice(6)));
+ if(![0,1].includes(nums[0])||nums.some((n,i)=>n!==nums[0]+i)||new Set(ids).size!==ids.length)throw Error('Incomplete native reader slots');
+ const items=ids.map((id,i)=>{const n=String(i+1);return {key:n,order:i+1,url:url+'#reader-page-'+n,filename:n.padStart(4,'0')+'.png',selector:'.page-break > img.wp-manga-chapter-img[id="'+id+'"]'};});
+ return {url,items,total:items.length,loaded:images.filter(im=>im.complete&&im.naturalWidth>0&&im.naturalHeight>0).length};
+})()'''
+
 
 def script_download_expected(raw_html,page_url):
+    soup=BeautifulSoup(raw_html,'html.parser')
     url=_chapter_url(page_url)
-    if not url: raise RuntimeError('Wrong chapter URL')
-    return [(str(i),url+'#reader-page-'+str(i)) for i in _slots(BeautifulSoup(raw_html,'html.parser'))]
+    if not url or _canonical(soup)!=url or title_from_html(soup)!=_SERIES_TITLE:
+        raise RuntimeError('Wrong native chapter for script plan')
+    return [(str(i),url+'#reader-page-'+str(i)) for i,_ in enumerate(_slots(soup),1)]

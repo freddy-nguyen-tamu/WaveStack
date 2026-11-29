@@ -395,7 +395,7 @@ finally:root.destroy()
             selected=[]
             try:
                 for path in paths:
-                    f=self.preview.probe(path);self.sources[f['id']]=f;selected.append({k:f[k] for k in ('id','name','size','type','count')})
+                    f=self.preview.probe(path);self.sources[f['id']]=f;selected.append({**{k:f[k] for k in ('id','name','size','type','count')},'lastModified':Path(path).stat().st_mtime_ns//1_000_000})
             finally:self.preview.close()
             return selected
     def thumbnail(self,source,page):
@@ -529,3 +529,4 @@ def main():
             try:app.preview.close()
             finally:app.render_lock.release()
 if __name__=='__main__':main()
+

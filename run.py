@@ -236,6 +236,7 @@ _PREFLIGHT_PYTHON = (
     ('test_native_chapter_download.py', 3),
     ('test_ordered_dom_transport.py', 6),
     ('test_script_stability_audit.py', 3),
+    ('test_series_queue.py', 5),
     ('test_site_separation.py', 3),
     ('test_github_fast_verification.py', 5),
     ('test_challenge_passive_resume.py', 6),
@@ -653,11 +654,87 @@ def _run_archive_retry_loop(args, *, call=None, sleep=None):
             raise SystemExit(130) from None
 
 
+_QUEUE_ENV = 'COMIC_ARCHIVER_QUEUE_ITEM'
+_QUEUE_FLAGS = {'--queue', '--authorized', '--no-shutdown', '--shutdown-on-complete'}
+
+
+def _configured_series_queue(argv):
+    # Explicit maintenance/single-comic commands retain their original meaning.
+    # A nonempty selection is inherited only by a queued child's fresh process.
+    if os.environ.get(_QUEUE_ENV) or not set(argv).issubset(_QUEUE_FLAGS):
+        if '--queue' in argv:
+            raise SystemExit('--queue only accepts --authorized and shutdown options in the parent process')
+        return ()
+    from site_specific import site_adapter
+    queue = tuple(getattr(site_adapter, 'SERIES_QUEUE', ()))
+    if not queue and '--queue' in argv:
+        raise SystemExit('The active adapter does not declare a series queue')
+    if queue:
+        if (any(not isinstance(row, (tuple,list)) or len(row)!=2 or
+                not isinstance(row[0],str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,127}',row[0]) or
+                not isinstance(row[1],str) or not row[1].strip() for row in queue) or
+                len({row[0] for row in queue})!=len(queue)):
+            raise SystemExit('Invalid adapter series queue: expected unique (key, title) entries')
+    return queue
+
+
+def _run_series_queue(queue, argv, *, call=None, prompt=None):
+    """Run one complete, independently scoped comic at a time.
+
+    Each child uses the existing retry supervisor and must pass the engine's
+    final publication gate. The parent never selects a different member until
+    that child returns success. No adapter swapping or manifest rewrites.
+    """
+    call = subprocess.call if call is None else call
+    prompt = input if prompt is None else prompt
+    print('SERIES_QUEUE: '+str(len(queue))+' separate comics, in order:', flush=True)
+    for i, (_, title) in enumerate(queue,1):
+        print(f'  {i}) {title}',flush=True)
+    if '--no-shutdown' in argv and '--shutdown-on-complete' in argv:
+        raise SystemExit('Choose either --no-shutdown or --shutdown-on-complete, not both.')
+    if '--authorized' not in argv:
+        print('You must have permission to archive and publish ALL listed comics.',flush=True)
+        if prompt('Type I HAVE RIGHTS to confirm permission for all listed comics: ').strip() != 'I HAVE RIGHTS':
+            raise SystemExit('Stopped without downloading or publishing.')
+    shutdown = '--shutdown-on-complete' in _shutdown_choice(
+        ['--resume', *[a for a in argv if a in ('--no-shutdown','--shutdown-on-complete')]], prompt=prompt)
+    for i, (key, title) in enumerate(queue, 1):
+        env = dict(os.environ, **{_QUEUE_ENV: key})
+        # Use focused publication when the existing shared registry exists.
+        # On a genuinely new installation, let the first member initialize it.
+        scope = 'comic' if (ROOT/'.archiver_state/open_reader_registry.json').is_file() else 'full'
+        args = ['--resume','--authorized','--require-complete', '--open-reader-update-scope',scope]
+        if scope == 'comic':
+            args.append('--skip-initial-github-check')
+        args.append('--shutdown-on-complete' if shutdown and i==len(queue) else '--no-shutdown')
+        print(f'SERIES_QUEUE_START {i}/{len(queue)} {title} [{key}]',flush=True)
+        try:
+            code = call([sys.executable,'-u',str(ROOT/'run.py'),*args],cwd=ROOT,env=env)
+        except KeyboardInterrupt:
+            print('SERIES_QUEUE_STOPPED: Ctrl+C; all verified progress retained.',flush=True)
+            raise SystemExit(130) from None
+        if code != 0:
+            print(f'SERIES_QUEUE_STOPPED: {title} exit={code}; later comics have not started. Rerun python run.py to resume.',flush=True)
+            raise SystemExit(130 if code in _RETRY_INTERRUPT_CODES else code)
+        print(f'SERIES_QUEUE_VERIFIED {i}/{len(queue)} {title}',flush=True)
+    print(f'SERIES_QUEUE_COMPLETE: all {len(queue)} comics published and verified.',flush=True)
+
+
 def main() -> None:
     os.chdir(ROOT)
     _relaunch_project_venv()
     if sys.argv[1:2] == [_RETRY_CHILD_FLAG]:
         _archive_retry_child(sys.argv[2:])
+        return
+    queue = _configured_series_queue(sys.argv[1:])
+    if queue:
+        # The legacy bootstrap can run a single comic and return zero; it must
+        # never masquerade as a completed queue item. Require prerequisites
+        # before launching any work. Existing installations already have them.
+        wrangler = ROOT / 'node_modules' / '.bin' / ('wrangler.cmd' if os.name == 'nt' else 'wrangler')
+        if not _check_dependencies() or not wrangler.exists() or shutil.which('git') is None:
+            raise SystemExit('Series queue needs the installed project dependencies, Git and local Wrangler. Install prerequisites before starting the queue.')
+        _run_series_queue(queue,sys.argv[1:])
         return
     no_auto_retry = '--no-auto-retry' in sys.argv[1:]
     if no_auto_retry:
@@ -687,6 +764,8 @@ def main() -> None:
     # first Cloudflare run despite requests/playwright already being installed.
     wrangler = ROOT / 'node_modules' / '.bin' / ('wrangler.cmd' if os.name == 'nt' else 'wrangler')
     if not _check_dependencies() or not wrangler.exists() or shutil.which('git') is None:
+        if '--require-complete' in sys.argv[1:]:
+            raise SystemExit('Queued run cannot bootstrap missing prerequisites or claim completion.')
         _bootstrap()
     import reusable.engine as engine
     args = sys.argv[1:]

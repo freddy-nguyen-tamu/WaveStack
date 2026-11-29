@@ -1,4 +1,3 @@
-
 """Account-wide, append-only library of archived comics on ONE Cloudflare Worker.
 
 No selector, site URL, chapter-title parser, or per-website hook lives here.
@@ -491,6 +490,8 @@ def _reader_hash(root):
     files.update(hash_inputs(root))
     from .open_reader_arcade import hash_inputs as arcade_hash_inputs
     files.update(arcade_hash_inputs(root, sha))
+    from .open_reader_fable import hash_inputs as fable_hash_inputs
+    files.update(fable_hash_inputs(root))
     return sha(canonical(files))
 
 
@@ -1190,6 +1191,8 @@ def stage_worker_assets(root, registry, stage, *, partial_records=None):
     manual_import.stage_assets(root, stage)
     from .open_reader_arcade import stage_assets as stage_arcade
     stage_arcade(root, stage)
+    from .open_reader_fable import stage_assets as stage_fable
+    stage_fable(root, stage)
     return payload
 
 
@@ -1234,6 +1237,8 @@ def _worker_config(stage, config_dir, root=None):
     if (root / 'reusable' / 'arcade' / 'games.json').is_file():
         from .open_reader_arcade import bind_database as arcade_bind_database
         arcade_bind_database(root, cfg)
+    from .open_reader_fable import bind_database as fable_bind_database
+    fable_bind_database(root, cfg)
     path = Path(config_dir) / 'wrangler.json'
     path.write_bytes(canonical(cfg))
     return path
@@ -1975,4 +1980,5 @@ def publish(engine, db, *, dry_run=False):
         print(f'OPEN-READER URL: {url}', flush=True)
         print(f'COMPLETED: {len(registry["comics"])} comics are verified in one Worker.', flush=True)
         return url
+
 

@@ -1,4 +1,4 @@
-
+import { fableRoute } from './fable_worker.mjs';
 import { manualRoute } from './manual_import_worker.mjs';
 import { arcadeRoute } from './arcade_worker.mjs';
 import { journeyRoute, journeyConfigured, archiveJourneyEvents } from './journey_worker.mjs';
@@ -696,6 +696,12 @@ export default {
     // same site session. Credentials never enter any public file or JS bundle.
     if(!await validSession(req,env))return unauthenticated(req);
     if(path==='/registry.json' && (req.method==='GET'||req.method==='HEAD'))return registryResponse(req,env);
+    const fable=await fableRoute(req,env,{gh,githubFile,privateArchive:async e=>{
+      if(!githubConfigured(e)||!/^[A-Za-z0-9-]{1,39}$/.test(String(e.GITHUB_OWNER||'')))return false;
+      const r=await fetch(`https://api.github.com/repos/${e.GITHUB_OWNER}/open-reader`,{headers:{Authorization:'Bearer '+await githubToken(e),Accept:'application/vnd.github+json','User-Agent':'open-reader-fable'}});
+      return r.ok&&(await r.json()).private===true;
+    }});
+    if(fable)return renewIfNeeded(req,env,fable);
     const arcade=await arcadeRoute(req,env,{githubFile});
     if(arcade)return arcade.headers.has('Set-Cookie')?arcade:renewIfNeeded(req,env,arcade);
     const manual=await manualRoute(req,env,{gh,githubFile,shaHex,boundedBody,githubConfigured,browserImportToken,importVolumeInventory,ctx});
@@ -728,4 +734,5 @@ export default {
   },
   async scheduled(event,env,_ctx){try{const out=await archiveJourneyEvents(env,journeyArchiveRemote,event?.scheduledTime??Date.now());console.log("JOURNEY_ARCHIVE",out.archived,out.reason);}catch(e){const detail=String(e?.message||e);const safe=/^(?:Journey (?:history|archive)|GitHub App installation rejected credential:)/.test(detail)?detail.slice(0,180):"database or network error";console.error("JOURNEY_ARCHIVE_PAUSED",safe);throw Error("Journey archive paused; unverified events remain in D1");}}
 };
+
 

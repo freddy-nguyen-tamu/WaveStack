@@ -1,0 +1,3 @@
+CREATE TABLE IF NOT EXISTS fable_character_v1 (id TEXT PRIMARY KEY, profile TEXT NOT NULL, memory TEXT NOT NULL, revision TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'active', import_hash TEXT, import_total INTEGER);
+CREATE TABLE IF NOT EXISTS fable_message_v1 (character_id TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, payload TEXT, cold_key TEXT, PRIMARY KEY(character_id,seq), UNIQUE(character_id,message_id), CHECK ((payload IS NULL)!=(cold_key IS NULL)));
+CREATE INDEX IF NOT EXISTS fable_hot_v1 ON fable_message_v1(character_id,seq) WHERE payload IS NOT NULL;

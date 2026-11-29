@@ -963,7 +963,8 @@ async function orderedDomCommand(action,payload,tab) {
     const canon=document.querySelector('link[rel="canonical"]')?.href||location.href;
     if(canon!==expected) throw Error('ORDERED_DOM: wrong canonical document');
     phase='locate';
-    const list=[...new Set(roots.flatMap(s=>[...document.querySelectorAll(s)].flatMap(root=>[...root.querySelectorAll(selector)])))];
+    const readerRoots=[...new Set(roots.flatMap(s=>[...document.querySelectorAll(s)]))];
+    const list=[...new Set(readerRoots.flatMap(root=>[...root.querySelectorAll(selector)]))];
     // A slot is a logical page, not necessarily a single DOM node. Readers
     // may retain hidden clones or duplicate the very same loaded resource.
     // Positioning is harmless even if acquisition identity is still ambiguous.
@@ -974,22 +975,66 @@ async function orderedDomCommand(action,payload,tab) {
       const layout=rect.width>0&&rect.height>0&&style.display!=='none';
       const visible=layout&&style.visibility==='visible'&&Number(style.opacity)!==0&&
         (typeof e.checkVisibility!=='function'||e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
-      return {valid:true,layout,visible,ready:visible&&!!e.complete&&e.naturalWidth>0&&e.naturalHeight>0&&!!e.currentSrc,
+      const decoded=!!e.complete&&e.naturalWidth>0&&e.naturalHeight>0&&!!e.currentSrc;
+      return {valid:true,layout,visible,decoded,ready:visible&&decoded,
         width:e.naturalWidth||0,height:e.naturalHeight||0,src:e.currentSrc||'',top:rect.top||0};
     };
     const entries=list.map(e=>({e,...describe(e)}));
-    const slotDetails=()=>JSON.stringify({phase:mode,selector,roots:roots.map(s=>({selector:s,count:document.querySelectorAll(s).length})),matches:list.length,elements:entries.slice(0,6).map(v=>({tag:v.e.tagName,connected:v.e.isConnected!==false,invalidAncestor:!!v.e.closest('noscript,script'),visible:v.visible,layout:v.layout,ready:v.ready,width:v.width,height:v.height,top:v.top,protocol:v.src?.split(':')[0]||'',sourceGroup:v.src?entries.findIndex(w=>w.src===v.src):null}))});
+    const slotDetails=()=>JSON.stringify({phase:mode,selector,roots:roots.map(s=>({selector:s,count:document.querySelectorAll(s).length})),matches:list.length,elements:entries.slice(0,6).map(v=>({tag:v.e.tagName,connected:v.e.isConnected!==false,invalidAncestor:!!v.e.closest('noscript,script'),visible:v.visible,layout:v.layout,decoded:v.decoded,ready:v.ready,width:v.width,height:v.height,top:v.top,protocol:v.src?.split(':')[0]||'',sourceGroup:v.src?entries.findIndex(w=>w.src===v.src):null}))});
     if(!list.length) return {state:'pending',reason:'Native slot temporarily absent '+slotDetails()};
     if(entries.some(v=>!v.valid)) return {state:'unavailable',reason:'Native slot invalid '+slotDetails()};
     phase='position';
     if(mode==='position') {
-      // Only position a declared slot. This choice never authorizes bytes.
-      // Even an opacity-zero lazy placeholder can have a valid layout box.
+      // Positioning must not require an image to be decoded or visible: the
+      // normal lazy-loading trigger may depend on reaching its placeholder.
+      // A positioning target is NEVER evidence for accepting image bytes.
       const targets=entries.filter(v=>v.layout);
-      if(!targets.length) return {state:'pending',reason:'Native slot has no layout '+slotDetails()};
-      const chosen=targets.find(v=>v.visible)||targets[0];
-      chosen.e.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-      return {state:'positioned'};
+      const chosen=targets.find(v=>v.visible)||targets[0]||entries[0];
+      const options={block:'center',inline:'nearest',behavior:'instant'};
+      if(chosen.layout) {
+        chosen.e.scrollIntoView(options);
+        return {state:'positioned',strategy:'image'};
+      }
+      const root=readerRoots.find(r=>r.contains?.(chosen.e));
+      const rect=chosen.e.getBoundingClientRect();
+      const hasBox=e=>{const b=e.getBoundingClientRect();return b.width>0&&b.height>0&&getComputedStyle(e).display!=='none';};
+      // Prefer the nearest real slot wrapper, not the whole chapter (which
+      // can be many screens tall). Do not select another page or click UI.
+      for(let e=chosen.e.parentElement;root&&e&&e!==root;e=e.parentElement) {
+        if(hasBox(e)&&typeof e.scrollIntoView==='function') {
+          e.scrollIntoView({...options,block:'start'});
+          return {state:'positioned',strategy:'slot-ancestor'};
+        }
+      }
+      // A zero-sized image may still have an actual document position. In
+      // particular, an unloaded placeholder can have a finite offscreen top.
+      // Native scrollIntoView also handles nested scrolling and horizontal axes.
+      if((chosen.e.getClientRects?.().length>0 || (Number.isFinite(rect.top)&&rect.top!==0) ||
+          (Number.isFinite(rect.left)&&rect.left!==0))&&typeof chosen.e.scrollIntoView==='function') {
+        chosen.e.scrollIntoView(options);
+        return {state:'positioned',strategy:'zero-size-slot'};
+      }
+      // No slot box yet. Make a bounded ordinary scroll in the nearest
+      // scrollable ancestor (including the reader itself), not an arbitrary
+      // page-wide jump. No mutation of src/loading/CSS or access controls.
+      const doc=document.scrollingElement||document.documentElement;
+      let scroller=null;
+      for(let e=chosen.e.parentElement;e&&e!==doc;e=e.parentElement) {
+        if(/^(auto|scroll|overlay)$/.test(getComputedStyle(e).overflowY||'')&&
+           e.clientHeight>0&&e.scrollHeight>e.clientHeight+2) {scroller=e;break;}
+      }
+      scroller=scroller||doc;
+      if(scroller) {
+        const viewport=scroller.clientHeight||0, bottom=Math.max(0,(scroller.scrollHeight||0)-viewport);
+        const y=scroller.scrollTop||0;
+        if(viewport>0&&bottom>0&&typeof scroller.scrollTo==='function') {
+          const step=Math.max(1,Math.floor(viewport*.8));
+          const top=y>=bottom-2?Math.max(0,y-step):Math.min(bottom,y+step);
+          scroller.scrollTo({top,behavior:'instant'});
+          return {state:'positioned',strategy:scroller===doc?'document-step':'nested-reader-step'};
+        }
+      }
+      return {state:'pending',reason:'Native slot has no positionable anchor or scroll range '+slotDetails()};
     }
     phase='layout';
     const visible=entries.filter(v=>v.visible), ready=visible.filter(v=>v.ready);
@@ -1089,13 +1134,15 @@ async function orderedDomCommand(action,payload,tab) {
     }
     return v;
   };
+  let positioning=null;
   if(payload.position) {
     const pos=await callInspect('position');
     if(pos.state!=='positioned') return receipt(pos.state,{reason:pos.reason});
+    positioning=pos.strategy||null;
     await sleep(250);
   }
   const dom=await callInspect('inspect');
-  if(dom.state!=='loaded') return receipt(dom.state,{reason:dom.reason});
+  if(dom.state!=='loaded') return receipt(dom.state,{reason:dom.reason+(positioning?' [position='+positioning+']':'')});
   if(dom.src.startsWith('https:')) {
     const key=normalizeResourceUrl(dom.src);
     const status=imageNetworkStatus.get(key)||imageWebRequestStatus.get(key);

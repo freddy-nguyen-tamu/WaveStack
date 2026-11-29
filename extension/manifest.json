@@ -9,7 +9,9 @@
   "content_scripts": [
     {
       "matches": [
-        "https://mangafire.to/title/pj5p9-mato-seihei-no-slave/chapter/*"
+        "https://toonily.com/serie/love-parameter-aeb8a349/*",
+        "https://toonily.com/serie/refrain-love-74e74ba2/*",
+        "https://toonily.com/serie/sweet-guy-ccbdcdd8/*"
       ],
       "js": [
         "content.js"
