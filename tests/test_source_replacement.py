@@ -8,7 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from reusable import source_replacement as reset, engine
-from test_four_series_queue import adapter
+def adapter(key):
+    cfg=({'id':'ajeossi-toonily-20261129-v1','slug':key,'old_scope':'mangadna-can-i-help-you-ajeossi','old_url_prefix':'https://mangadna.com/manga/can-i-help-you-ajeossi/'} if key=='can-i-help-you-ajeossi' else None)
+    return SimpleNamespace(ARCHIVE_SOURCE_RESET=cfg,SOURCE_NAME='toonily-'+key,DEFAULT_START_URL='https://toonily.com/serie/can-i-help-you-7638c564/chapter-1/',SERIES_SLUG_HINT=key,series_slug_from_url=lambda url:key if str(url).startswith("https://toonily.com/serie/can-i-help-you-7638c564/") else None)
 import run
 
 class Fake:

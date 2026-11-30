@@ -1,5 +1,6 @@
 
 
+
 /* One selected real browser tab + authenticated loopback Python. No automation stealth. */
 let state = null;
 let polling = false;
@@ -355,6 +356,7 @@ if (chrome.debugger?.onEvent?.addListener) {
       if(observed?.id===params.requestId) {
         observed.finished=method==='Network.loadingFinished';
         observed.failed=method==='Network.loadingFailed';
+        observed.httpTerminal=observed.failed&&observed.status>=400&&!params.blockedReason&&!params.corsErrorStatus&&['net::ERR_HTTP_RESPONSE_CODE_FAILURE','net::ERR_ABORTED'].includes(params.errorText);
       }
       scopedImageRequestKeys.delete(params.requestId);
     }
@@ -1000,8 +1002,11 @@ async function orderedDomCommand(action,payload,tab) {
       const layout=rect.width>0&&rect.height>0&&style.display!=='none';
       const visible=layout&&style.visibility==='visible'&&Number(style.opacity)!==0&&
         (typeof e.checkVisibility!=='function'||e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
-      const decoded=!!e.complete&&e.naturalWidth>0&&e.naturalHeight>0&&!!e.currentSrc;
-      return {valid:true,layout,visible,decoded,ready:visible&&decoded,
+      const declared=e.getAttribute?.('data-src')||e.getAttribute?.('data-original')||e.getAttribute?.('data-lazy-src')||'';
+      let placeholder=false;
+      if(declared&&/^data:/i.test(e.currentSrc||'')){try {const u=new URL(declared,location.href);placeholder=u.protocol==='https:'&&!u.username&&!u.password&&!u.port;}catch{}}
+      const decoded=!placeholder&&!!e.complete&&e.naturalWidth>0&&e.naturalHeight>0&&!!e.currentSrc;
+      return {valid:true,layout,visible,decoded,placeholder,declared,ready:visible&&decoded,
         width:e.naturalWidth||0,height:e.naturalHeight||0,src:e.currentSrc||'',top:rect.top||0};
     };
     const entries=list.map(e=>({e,...describe(e)}));
@@ -1087,8 +1092,8 @@ async function orderedDomCommand(action,payload,tab) {
       // missing wrapper, an unloaded lazy image, a hidden clone, or a timeout.
       const v=entries.length===1?entries[0]:null;
       let brokenSrc=null;
-      if(v&&v.valid&&v.visible&&!v.width&&!v.height) {
-        const raw=v.e.currentSrc||v.e.getAttribute?.('src');
+      if(v&&v.valid&&!v.decoded&&((!v.width&&!v.height)||v.placeholder)) {
+        const raw=v.placeholder?v.declared:(v.e.currentSrc||v.e.getAttribute?.('src')||v.declared);
         if(raw) {try {const u=new URL(raw,location.href);if(u.protocol==='https:'&&!u.username&&!u.password&&!u.port)brokenSrc=u.href;}catch{}}
       }
       return {state:'pending',reason:'Native slot not decoded '+slotDetails(),brokenSrc,brokenComplete:!!v?.e?.complete};
@@ -1188,24 +1193,10 @@ async function orderedDomCommand(action,payload,tab) {
     }
     return v;
   };
-  let positioning=null;
-  if(payload.position) {
-    const pos=await callInspect('position');
-    if(pos.state!=='positioned') return receipt(pos.state,{reason:pos.reason});
-    positioning=pos.strategy||null;
-    await sleep(250);
-  }
-  const dom=await callInspect('inspect');
-  if(dom.state!=='loaded') {
-    const extra={reason:dom.reason+(positioning?' [position='+positioning+']':'')};
-    // Metadata only, never a fresh request or a retry through another CDN.
-    // Require the same current top-frame loader and completed response.
-    if(dom.state==='pending'&&dom.brokenSrc&&safeReaderHttps(dom.brokenSrc)) {
-      const key=normalizeResourceUrl(dom.brokenSrc),epoch=imageMemoryEpoch;
-      // A browser-complete broken image whose initial request predated the
-      // observer may need one ordinary guarded chapter reload. Never probe a CDN.
-      extra.brokenImage={url:key,complete:dom.brokenComplete===true};
-      let tree=null;
+  // Reuse one document-scoped evidence reader for broken and HTTP-error-body images.
+  const scopedFailure=async key=>{
+    const epoch=imageMemoryEpoch;
+  let tree=null;
       if(inspectedReady&&inspectedTabId===tabId)try {tree=await checkedIO(cdp('Page.getResourceTree'),'ordered DOM failure provenance',8000);}catch{}
       await checkDocument(plan.nonce);
       const frame=tree?.frameTree?.frame;
@@ -1215,11 +1206,29 @@ async function orderedDomCommand(action,payload,tab) {
       // alone, so a previous chapter/reload cannot poison the current page.
       const web=imageWebRequestStatus.get(key);
       let net=null,debuggerReady=false;
-      if(observed?.finished&&!observed.failed&&!observed.fromServiceWorker) {
+      if((observed?.finished&&!observed.failed||observed?.httpTerminal)&&!observed.fromServiceWorker) {
         net={status:observed.status,failed:false,fromServiceWorker:false,fromDiskCache:!!observed.fromDiskCache};debuggerReady=true;
       } else if(!observed&&plan.documentId&&web?.documentId===plan.documentId&&web.frameId===0&&web.epoch===epoch) {
         net={status:web.status,failed:false,source:'chrome.webRequest',observedInManagedTab:true,fromDiskCache:!!web.fromCache};
       }
+    return {net,debuggerReady,epoch};
+  };
+  let positioning=null;
+  if(payload.position) {
+    const pos=await callInspect('position');
+    if(pos.state!=='positioned'&&(pos.state!=='pending'||String(pos.reason).startsWith('missing '))) return receipt(pos.state,{reason:pos.reason});
+    positioning=pos.strategy||null;
+    if(pos.state==='positioned')await sleep(250);
+  }
+  const dom=await callInspect('inspect');
+  if(dom.state!=='loaded') {
+    const extra={reason:dom.reason+(positioning?' [position='+positioning+']':'')};
+    // Metadata only, never a fresh request or a retry through another CDN.
+    // Require the same current top-frame loader and completed response.
+    if(dom.state==='pending'&&dom.brokenSrc&&safeReaderHttps(dom.brokenSrc)) {
+      const key=normalizeResourceUrl(dom.brokenSrc);
+      extra.brokenImage={url:key,complete:dom.brokenComplete===true,decoded:false};
+      const {net,debuggerReady,epoch}=await scopedFailure(key);
       if(net?.status>=400) {
         const current=await callInspect('inspect');
         if(current.state==='pending'&&current.brokenSrc===dom.brokenSrc&&epoch===imageMemoryEpoch) {
@@ -1232,10 +1241,24 @@ async function orderedDomCommand(action,payload,tab) {
   }
   if(dom.src.startsWith('https:')) {
     const key=normalizeResourceUrl(dom.src);
-    const status=imageNetworkStatus.get(key)||imageWebRequestStatus.get(key);
-    if(status?.status>=400) return receipt('denied',{reason:'HTTP '+status.status,status:status.status});
+    const legacyStatus=imageNetworkStatus.get(key)||imageWebRequestStatus.get(key);
+    // Access restrictions remain fail-closed even without document-scoped proof.
+    if([401,403,429].includes(legacyStatus?.status))return receipt('denied',{reason:'HTTP '+legacyStatus.status,status:legacyStatus.status});
+    // Even a decoded PNG/JPEG may be the server's HTTP error illustration.
+    // Never save it as a panel when a completed exact-document HTTP error exists.
     const original=await scopedReaderOriginal(key,tabId,expected);
-    if(original.status>=400)return receipt('denied',{reason:'HTTP '+original.status,status:original.status});
+    const web=imageWebRequestStatus.get(key);
+    if(original.status>=400 || (plan.documentId&&web?.documentId===plan.documentId&&web.frameId===0&&web.epoch===imageMemoryEpoch&&web.status>=400)) {
+      const {net,debuggerReady,epoch}=await scopedFailure(key);
+      const status=net?.status||original.status||web?.status;
+      if([401,403,429].includes(status))return receipt('denied',{reason:'HTTP '+status,status});
+      if(net&&(status===404||status===410||status>=500&&status<=599)) {
+        const now=await callInspect('inspect');
+        if(now.state==='loaded'&&now.src===dom.src&&now.width===dom.width&&now.height===dom.height&&epoch===imageMemoryEpoch)
+          return receipt('pending',{reason:'HTTP '+status+' error response contains decoded image data',serverEvidence:{url:key,debuggerReady,capturedOriginal:false,network:net,dom:{found:true,loaded:true,httpErrorBody:true,dimensions:[dom.width,dom.height]}}});
+      }
+      return receipt('pending',{reason:'Unconfirmed HTTP image error '+status,brokenImage:{url:key,complete:true}});
+    }
     if(original.failed)return receipt('pending',{reason:'Reader image network request failed'});
     const body=original.body;
     if(body) {
@@ -1481,7 +1504,7 @@ async function execute(job) {
   // Provider-neutral metadata UI operation. Selectors come from the local adapter.
   // Exactly one visible, enabled button, on the already managed document.
   // One shot only: a lost acknowledgement is never a reason to click again.
-  if (action === 'catalog_button' || action === 'catalog_navigate_button') {
+  if (action === 'catalog_button' || action === 'catalog_navigate_button' || action === 'catalog_label') {
     const navigation=action==='catalog_navigate_button';
     const tabId=state.tabId;
     const before=await checkedIO(tabsGet(tabId),'catalog document',5000);
@@ -1494,16 +1517,16 @@ async function execute(job) {
     if (!chrome.scripting?.executeScript) throw Error('Catalog button requires Chrome/Edge');
     if(navigation) { clearImageMemory(); nativeChapterPlan=null; orderedDomPlan=null; }
     const result=await checkedIO(chrome.scripting.executeScript({target:{tabId},
-      func:(selector,text,expected)=>{
+      func:(selector,text,expected,labelMode)=>{
         if(location.href!==expected) throw Error('Catalog document changed');
-        const visible=el=>el instanceof HTMLButtonElement && el.type==='button' &&
+        const visible=el=>(labelMode ? el instanceof HTMLLabelElement && el.control instanceof HTMLInputElement && ['checkbox','radio'].includes(el.control.type) && !el.control.disabled : el instanceof HTMLButtonElement && el.type==='button') &&
           !el.disabled && el.getAttribute('aria-disabled')!=='true' &&
           el.getClientRects().length>0 && getComputedStyle(el).visibility==='visible';
         const buttons=[...document.querySelectorAll(selector)].filter(el=>visible(el) &&
           (text==null || el.textContent.trim()===text));
         if(buttons.length!==1) throw Error('Expected exactly one enabled catalog button; found '+buttons.length);
         buttons[0].click(); return {clicked:true,url:location.href};
-      },args:[selector,text,before.url]}),'catalog button click',10000);
+      },args:[selector,text,before.url,action==='catalog_label']}),'catalog button click',10000);
     const receipt=result?.[0]?.result;
     const after=await checkedIO(tabsGet(tabId),'catalog document after click',5000);
     if(!receipt?.clicked || state.tabId!==tabId || !sourceMatches(after.url) ||
@@ -2273,6 +2296,8 @@ chrome.runtime.onMessage.addListener((m,_sender,respond) => {
       capture:captureDiagnostics()});
   }
 });
+
+
 
 
 

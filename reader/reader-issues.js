@@ -154,6 +154,7 @@
         const status=Number(c.http_status);
         const reason=c.replacement_present?' · replacement saved':
           (Number.isInteger(status)&&status>=400&&status<=599?' · confirmed HTTP '+status:
+           c.reason==='adapter_confirmed_malformed_source_reference'?' · malformed source image URL':
            ' · confirmed original placeholder');
         const display=text('span','Panel '+ordinal+reason,'ri-panel-label');
         line.append(display);

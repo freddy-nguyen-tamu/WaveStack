@@ -1,3 +1,4 @@
+
 """Offline regression for named native reader entries (no website requests)."""
 import html
 import importlib.util
@@ -23,7 +24,7 @@ def fixture(a,rows,current='chapter-0',reverse_footer=False):
             '<div class="reading-content"><div class="page-break"><img id="image-0" class="wp-manga-chapter-img"></div></div>')
 
 
-@unittest.skipUnless('SERIES_QUEUE' in (ROOT/'site_specific/site_adapter.py').read_text(encoding='utf-8'), 'active adapter is not the Toonily queue')
+@unittest.skipUnless("'sweet-guy':" in (ROOT/'site_specific/site_adapter.py').read_text(encoding='utf-8'), 'active adapter is not the Toonily queue')
 class NamedCatalogTests(unittest.TestCase):
     def setUp(self):
         self.a=adapter('sweet-guy')
@@ -63,3 +64,5 @@ class NamedCatalogTests(unittest.TestCase):
         self.assertNotEqual(other.SOURCE_NAME,self.a.SOURCE_NAME)
 
 if __name__=='__main__':unittest.main()
+
+

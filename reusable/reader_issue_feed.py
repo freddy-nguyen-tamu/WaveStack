@@ -31,7 +31,7 @@ def _option(db, key, default=''):
 def _accepted(record):
     if not isinstance(record, dict):
         return False
-    if (record.get('reason') == 'adapter_confirmed_origin_placeholder' and
+    if (record.get('reason') in ('adapter_confirmed_origin_placeholder', 'adapter_confirmed_malformed_source_reference') and
         record.get('adapter_confirmed') is True and
         record.get('dom_unloaded') is True and
         str(record.get('url') or '').startswith('https://')):

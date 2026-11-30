@@ -331,7 +331,7 @@ def classify_source_image_server_error(url, report, *, prior_status=None):
     network, dom = report.get('network'), report.get('dom')
     if not isinstance(network, dict) or not isinstance(dom, dict):
         return None
-    if report.get('url') != url or not dom.get('found') or dom.get('loaded') is not False:
+    if report.get('url') != url or not dom.get('found') or (dom.get('loaded') is not False and dom.get('httpErrorBody') is not True):
         return None
     if network.get('failed') or network.get('fromServiceWorker'):
         return None

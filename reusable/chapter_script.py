@@ -1,5 +1,3 @@
-
-
 """Opt-in chapter-level browser downloads. Existing capture strategy is untouched."""
 from __future__ import annotations
 
@@ -79,6 +77,8 @@ from __future__ import annotations
 # the native progress/catalog DOM; the adapter must never guess image URLs.
 # Native button-driven catalogs may use catalog_button (same document) or
 # catalog_navigate_button (same source scope; verify destination in adapter).
+# catalog_label activates only a visible native checkbox/radio label in the
+# same managed document (e.g. a reading-mode toggle), not arbitrary scripts.
 # BRIDGE_IMAGE_HOSTS is optional for ordered-dom and loaded-resource reads of
 # already-delivered HTTPS bytes. No predeclared CDN is required for a decoded
 # image proven by the exact scoped reader slot and managed document. Unknown
@@ -236,7 +236,7 @@ def _ordered_dom_zip(directory, files, manifest):
     return target
 
 
-def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=None,prior_server=None,reloads=0):
+def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=None,prior_server=None,reloads=0,prior_confirmed=None):
     url=chapter.url
     # Discover the whole declared native slot list BEFORE scrolling. Blob URLs
     # change across navigation; only stable page identity belongs in checkpoints.
@@ -272,9 +272,15 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
     event('SCRIPT_DOWNLOAD_PLAN',chapter=chapter.chapter_id,total=len(items),reused=len(saved),missing=len(items)-len(saved),loaded=plan.get('loaded'),transport='ordered-dom')
     # Share the existing legacy classifier and deferral exception; no adapter
     # may invent missing panels from an ordinary timeout or capture failure.
-    server_failures={}; retry_server={}; unresolved={}
+    # Keep affirmative evidence across an in-process guarded reload, but never
+    # reuse a disk report as evidence in a later run. A verified checkpoint wins.
+    server_failures={k:v for k,v in (prior_confirmed or {}).items() if k not in saved}; retry_server={}; unresolved={}
+    def confirm(key, classification):
+        server_failures[key]=classification
+        _atomic_write(directory/'confirmed_server_failures.json',{'chapter_id':chapter.chapter_id,'chapter_url':url,'recorded_at':utc(),'failures':server_failures})
+        event('SOURCE_IMAGE_SERVER_FAILURE_TOLERATED',image_key=key,status=classification['status'],reason=classification['reason'],chapter_will_remain_unpublished=True,continue_later_images=True)
     for x in items:
-        if x['key'] in saved: continue
+        if x['key'] in saved or x['key'] in server_failures: continue
         deadline=time.monotonic()+60; next_position=0.0; last_reason=None
         while True:
             position=time.monotonic()>=next_position
@@ -319,15 +325,31 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
                 previous=prior.get('status') if prior.get('url')==image_url and not net.get('fromDiskCache') else None
                 classification=classify_source_image_server_error(image_url,evidence,prior_status=previous) if isinstance(image_url,str) and image_url.startswith('https://') else None
                 if classification:
-                    server_failures[x['key']]=classification
-                    _atomic_write(directory/'confirmed_server_failures.json',{'chapter_id':chapter.chapter_id,'chapter_url':url,'recorded_at':utc(),'failures':server_failures})
-                    event('SOURCE_IMAGE_SERVER_FAILURE_TOLERATED',image_key=x['key'],status=classification['status'],reason=classification['reason'],chapter_will_remain_unpublished=True,continue_later_images=True)
+                    confirm(x['key'],classification)
                     break
                 if reloads<2 and prior.get('status') is None and type(status) is int and 500<=status<=599 and not net.get('fromDiskCache') and classify_source_image_server_error(image_url,evidence,prior_status=status):
                     retry_server[x['key']]={'url':image_url,'status':status}
                     break
+            # Legacy's explicit, independently human-confirmed gap mechanism is
+            # also available in this transport. Never treat an ordinary timeout,
+            # decoded error-free image or transfer failure as such a confirmation.
+            broken=r.get('brokenImage')
+            if isinstance(broken,dict) and broken.get('decoded') is False:
+                from .engine import adapter_confirmed_source_missing
+                classification=adapter_confirmed_source_missing(url,chapter.chapter_id,x['key'],{'loaded':False},broken.get('url'),getattr(adapter,'SOURCE_CONFIRMED_MISSING_PANELS',{}))
+                # Reuse the legacy report schema/exception for a source-specific
+                # malformed URL proven by a completed, broken native DOM slot.
+                # Never convert missing receipts or decoded transfer errors.
+                source_rule=getattr(adapter,'confirmed_broken_source_reference',None)
+                if not classification and broken.get('complete') is True and callable(source_rule) and source_rule(url,x['key'],broken):
+                    classification=adapter_confirmed_source_missing(url,chapter.chapter_id,x['key'],{'loaded':False},broken.get('url'),{url:[x['key']]})
+                    if classification:
+                        classification['reason']='adapter_confirmed_malformed_source_reference'
+                        classification['confirmation']='adapter_matched_malformed_source_reference_in_completed_broken_dom'
+                if classification:
+                    confirm(x['key'],classification)
+                    break
             if time.monotonic()>deadline:
-                broken=r.get('brokenImage')
                 # Late debugger attachment may have missed an already broken
                 # image's first response. One normal guarded reload can recover
                 # evidence. An unobserved timeout is NEVER a server failure.
@@ -348,10 +370,12 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
         else:page.goto(url,wait_until='domcontentloaded',timeout=50000)
         after=getattr(adapter,'after_chapter_visit',None)
         if callable(after):after(page,url)
-        return _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=guard,prior_server=retry_server,reloads=reloads+1)
+        return _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,source_title,guard=guard,prior_server=retry_server,reloads=reloads+1,prior_confirmed=server_failures)
     if unresolved:
         raise RuntimeError('ORDERED_DOM: unconfirmed image failures '+','.join(unresolved)+'; later images checkpointed; no server failure inferred: '+next(iter(unresolved.values())))
     if server_failures:
+        # Rewrite the complete evidence set after reloads before deferral.
+        _atomic_write(directory/'confirmed_server_failures.json',{'chapter_id':chapter.chapter_id,'chapter_url':url,'recorded_at':utc(),'failures':server_failures})
         from .engine import SourceImageServerUnavailable
         event('CHAPTER_SERVER_IMAGES_DEFERRED',chapter=chapter.chapter_id,confirmed_missing=list(server_failures),verified_images=len(saved),expected=len(items),no_incomplete_publication=True)
         raise SourceImageServerUnavailable(chapter.chapter_id,server_failures)
@@ -501,10 +525,3 @@ def acquire(page, chapter, directory, adapter, config, guard, event, utc, source
         raise RuntimeError('SCRIPT_DOWNLOAD: invalid final manifest order')
     event('SCRIPT_DOWNLOAD_COMPLETE',chapter=chapter.chapter_id,images=len(files))
     return files,{'chapter_id':chapter.chapter_id,'label':source_title,'chapter_title':source_title,'original_url':chapter_url,'images':manifest,'total_images':len(files),'created_at':utc()}
-
-
-
-
-
-
-

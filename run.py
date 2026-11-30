@@ -238,6 +238,8 @@ _PREFLIGHT_PYTHON = (
     ('test_script_stability_audit.py', 3),
     ('test_series_queue.py', 5),
     ('test_four_series_queue.py', 5),
+    ('test_five_series_queue.py', 5),
+    ('test_ordered_dom_server_recovery.py', 4),
     ('test_source_replacement.py', 4),
     ('test_site_separation.py', 3),
     ('test_github_fast_verification.py', 5),

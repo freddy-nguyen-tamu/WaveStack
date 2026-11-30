@@ -1,5 +1,6 @@
 
 
+
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),crypto=require('node:crypto');
 const src=fs.readFileSync(path.join(__dirname,'../reusable/browser_bridge_extension/background.js'),'utf8');
@@ -33,6 +34,13 @@ const observed=(id,frameId,loaderId,status=200,tabId=7)=>{event('Network.respons
 observed('unrelated-tab','top','doc',200,8);observed('other-frame','other','childdoc');observed('stale-document','top','old');assert.ok(!resourceCalls.some(c=>c.method==='Network.getResponseBody'));r=await exec('script_dom_read',payload);assert.equal(r.via,'reader-decoded-png');assert.ok(!resourceCalls.some(c=>c.method==='Network.getResponseBody'));
 resourceCalls=[];observed('current-image','top','doc');assert.ok(!resourceCalls.some(c=>c.method==='Network.getResponseBody'));r=await exec('script_dom_read',payload);assert.equal(r.via,'reader-https-original');assert.ok(resourceCalls.some(c=>c.method==='Network.getResponseBody'&&c.params.requestId==='current-image'));assert.equal(fetchCount,before);
 resourceCalls=[];observed('denied-image','top','doc',403);r=await exec('script_dom_read',payload);assert.equal(r.state,'denied');assert.match(r.reason,/HTTP 403/);assert.ok(!resourceCalls.some(c=>c.method==='Network.getResponseBody'));assert.equal(fetchCount,before);
+// A decodable HTTP error illustration must not become a verified page.
+observed('decoded-error','top','doc',404);r=await exec('script_dom_read',payload);assert.equal(r.state,'pending');assert.equal(r.serverEvidence.network.status,404);assert.equal(r.serverEvidence.dom.httpErrorBody,true);assert.equal(r.base64,undefined);
+// A lazy data-URI placeholder cannot be archived instead of its declared HTTPS image.
+const previousSrc=im.currentSrc,previousGet=im.getAttribute;
+im.currentSrc='data:image/gif;base64,AA==';im.getAttribute=k=>k==='data-src'?resourceURL:null;
+r=await exec('script_dom_read',payload);assert.equal(r.state,'pending');assert.equal(r.serverEvidence.network.status,404);assert.equal(r.base64,undefined);
+im.currentSrc=previousSrc;im.getAttribute=previousGet;
 // Only a broken exact IMG with a completed current-loader HTTP response can
 // carry evidence. A stale loader or undecoded lazy image cannot authorize a gap.
 const beforeBroken={w:im.naturalWidth,h:im.naturalHeight,src:im.currentSrc};
@@ -43,6 +51,8 @@ im.complete=false;r=await exec('script_dom_read',payload);assert.equal(r.serverE
 event('Network.requestWillBeSent',{type:'Image',request:{url:resourceURL},requestId:'fresh-retry',frameId:'top',loaderId:'doc'});r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence,undefined);
 event('Network.responseReceived',{type:'Image',response:{url:resourceURL,status:404},requestId:'fresh-retry',frameId:'top',loaderId:'doc'});r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence,undefined);
 event('Network.loadingFinished',{requestId:'fresh-retry'});r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence.network.status,404);
+event('Network.requestWillBeSent',{type:'Image',request:{url:resourceURL},requestId:'error-terminal',frameId:'top',loaderId:'doc'});event('Network.responseReceived',{type:'Image',response:{url:resourceURL,status:404},requestId:'error-terminal',frameId:'top',loaderId:'doc'});event('Network.loadingFailed',{requestId:'error-terminal',errorText:'net::ERR_HTTP_RESPONSE_CODE_FAILURE'});r=await exec('script_dom_read',payload);assert.equal(r.serverEvidence.network.status,404);
+
 im.complete=true;observed('missing-limit','top','doc',429);r=await exec('script_dom_read',payload);assert.equal(r.state,'denied');assert.equal(r.status,429);
 im.naturalWidth=beforeBroken.w;im.naturalHeight=beforeBroken.h;im.currentSrc=beforeBroken.src;
 im.currentSrc='blob:https://elsewhere.example.test/a';r=await exec('script_dom_read',payload);assert.equal(r.state,'denied');
@@ -113,6 +123,8 @@ document.querySelectorAll=originalQuery;
 
 canon='https://reader.example.test/chapter/2/';await assert.rejects(exec('script_dom_read',payload),/document replaced/);
 console.log('PASS original blob, revoked blob PNG, tainted canvas, loaded HTTPS, denial, host scope, pending load, route changes, wrong slot and document');})().catch(e=>{console.error(e);process.exitCode=1});
+
+
 
 
 

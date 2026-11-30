@@ -23,6 +23,7 @@ def doc(a,body,url=None):
     return f'<html><head><link rel="canonical" href="{url or a.DEFAULT_START_URL}"></head><body><h1 id="chapter-heading">{title} Chapter {a._route_number(url or a.DEFAULT_START_URL)}</h1>{body}</body></html>'
 
 
+@unittest.skipUnless("'red-light':" in (ROOT/'site_specific/site_adapter.py').read_text(encoding='utf-8'), 'historical four-series adapter not active')
 class FourSeriesTests(unittest.TestCase):
     def test_queue_and_shared_script(self):
         a=adapter('red-light'); keys=[k for k,_ in a.SERIES_QUEUE]

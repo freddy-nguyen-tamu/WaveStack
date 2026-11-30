@@ -1,4 +1,3 @@
-
 """Targeted, non-destructive shared Open Reader publication.
 
 Uses the verified *live* registry as its baseline. Unlike the account-wide
@@ -332,17 +331,15 @@ def publish(engine, db, *, scope):
         registry['worker_url']=deployed
         registry['verified_frontend_hash'] = payload['frontend_hash']
         reader.save_state(engine,registry)
-        reader._checkpoint_shared_registry(engine,db,owner,token,registry,
-                                           known_sha,{reader.WORKER_NAME})
-        # Record the complete staged inventory only after successful deployment
-        # and registry verification. This lets subsequent runs compare bytes
-        # locally, without requesting unchanged assets from Cloudflare.
+        # Cloudflare is independently verified. Persist its receipt BEFORE the
+        # private GitHub checkpoint, so a failed backup cannot trigger redeploy.
         engine.atomic_json(_receipt_path(engine.ROOT), {'url':deployed,
                            'registry':reader.sha(reader.canonical(payload)),
                            'assets':assets,'worker':signature})
+        reader._checkpoint_shared_registry(engine,db,owner,token,registry,
+                                           known_sha,{reader.WORKER_NAME})
         if scope == 'comic':
             _checkpoint_current(db,engine,registry,current_slug)
             _target_readmes(engine,owner,token,registry,current_slug)
         print('open-reader: '+scope+' update verified; unchanged routes not audited.',flush=True)
         return deployed
-

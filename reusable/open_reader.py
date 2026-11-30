@@ -1,4 +1,3 @@
-
 """Account-wide, append-only library of archived comics on ONE Cloudflare Worker.
 
 No selector, site URL, chapter-title parser, or per-website hook lives here.
@@ -31,6 +30,9 @@ SCHEMA = 2
 WORKER_ASSET_MAX_BYTES = 25 * 1024 * 1024
 REGISTRY_PART_BYTES = 8 * 1024 * 1024
 REGISTRY_INDEX = 'registry-parts/index.json'
+# Private GitHub checkpoint: small immutable blobs, one atomic branch update.
+PRIVATE_REGISTRY_PART_BYTES = 4 * 1024 * 1024
+PRIVATE_REGISTRY_FORMAT = 'open-reader-registry-parts-v1'
 SLUG_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$')
 VOLUME_RE = re.compile(r'^([a-z0-9-]+)-vol-(\d{3})$')
 READER_RE = re.compile(r'^([a-z0-9-]+)-reader$')
@@ -1667,6 +1669,95 @@ def _sync_github_readme(engine, owner, token, repo, slug, route):
     return True
 
 
+def _private_registry_bytes(engine, owner, token, branch):
+    """Read legacy JSON or reconstruct a verified, immutable sharded checkpoint."""
+    raw = _repo_contents(engine, owner, token, WORKER_NAME, 'registry.json', ref=branch)
+    if raw is None:
+        return None
+    try:
+        index = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return raw  # The existing caller validates legacy JSON.
+    if not isinstance(index, dict) or index.get('format') != PRIVATE_REGISTRY_FORMAT:
+        return raw
+    parts = index.get('parts')
+    if (index.get('version') != SCHEMA or not isinstance(parts, list) or not parts
+            or not isinstance(index.get('size'), int) or index['size'] <= 0
+            or not re.fullmatch(r'[0-9a-f]{64}', str(index.get('sha256', '')))):
+        raise RuntimeError('Invalid private registry part index')
+    chunks = []
+    for part in parts:
+        if (not isinstance(part, dict) or not re.fullmatch(r'[0-9a-f]{40}', str(part.get('blob', '')))
+                or not isinstance(part.get('size'), int) or not 0 < part['size'] <= PRIVATE_REGISTRY_PART_BYTES
+                or not re.fullmatch(r'[0-9a-f]{64}', str(part.get('sha256', '')))):
+            raise RuntimeError('Invalid private registry part descriptor')
+        result = engine.github_http('GET', f'{engine.GITHUB_API}/repos/{owner}/{WORKER_NAME}/git/blobs/{part["blob"]}', token)
+        if result.status_code != 200:
+            raise RuntimeError(f'Private registry part unavailable: HTTP {result.status_code}')
+        body = base64.b64decode(result.json()['content'], validate=False)
+        if len(body) != part['size'] or sha(body) != part['sha256']:
+            raise RuntimeError('Private registry part checksum mismatch')
+        chunks.append(body)
+    data = b''.join(chunks)
+    if len(data) != index['size'] or sha(data) != index['sha256']:
+        raise RuntimeError('Private registry complete checksum mismatch')
+    return data
+
+
+def _registry_parts_commit(engine, owner, token, branch, expected_sha, data):
+    """Publish all parts and pointer in one non-forced Git-data commit.
+
+    No individual request contains the whole registry; old branch remains readable
+    until the ref update. Other files in the shared private repo are preserved.
+    """
+    base = f'{engine.GITHUB_API}/repos/{owner}/{WORKER_NAME}'
+    ref = 'heads/' + quote(branch, safe='/')
+
+    def call(method, path, accepted, **kwargs):
+        result = engine.github_http(method, base + path, token, **kwargs)
+        if result.status_code not in accepted:
+            # Log only GitHub's message, never authorization or request content.
+            try:
+                detail = str(result.json().get('message', ''))[:300]
+            except (ValueError, AttributeError):
+                detail = ''
+            raise RuntimeError(f'Private registry parts {method} {path}: HTTP {result.status_code} {detail}')
+        return result.json()
+
+    head = call('GET', '/git/ref/' + ref, (200,))['object']['sha']
+    original = engine.github_http('GET', base + '/contents/registry.json?ref=' + quote(head, safe=''), token)
+    if original.status_code not in (200, 404):
+        raise RuntimeError(f'Cannot inspect registry at Git head: HTTP {original.status_code}')
+    observed = original.json().get('sha') if original.status_code == 200 else None
+    if (original.status_code == 200 and not observed) or observed != expected_sha:
+        raise RuntimeError('GitHub open-reader registry changed during publication; refusing overwrite')
+    parent = call('GET', '/git/commits/' + head, (200,))
+    entries, parts = [], []
+
+    def add(path, payload):
+        blob = call('POST', '/git/blobs', (201,), json={
+            'content': base64.b64encode(payload).decode('ascii'), 'encoding': 'base64'})['sha']
+        expected = hashlib.sha1(f'blob {len(payload)}\0'.encode('ascii') + payload).hexdigest()
+        if blob != expected:
+            raise RuntimeError('GitHub returned unexpected registry blob identity')
+        entries.append({'path': path, 'mode': '100644', 'type': 'blob', 'sha': blob})
+        return blob
+
+    for offset in range(0, len(data), PRIVATE_REGISTRY_PART_BYTES):
+        chunk = data[offset:offset + PRIVATE_REGISTRY_PART_BYTES]
+        digest = add(f'private-registry-parts/part-{len(parts):06d}.bin', chunk)
+        parts.append({'blob': digest, 'size': len(chunk), 'sha256': sha(chunk)})
+    pointer = canonical({'format': PRIVATE_REGISTRY_FORMAT, 'version': SCHEMA,
+                         'size': len(data), 'sha256': sha(data), 'parts': parts})
+    add('registry.json', pointer)
+    tree = call('POST', '/git/trees', (201,), json={
+        'base_tree': parent['tree']['sha'], 'tree': entries})['sha']
+    commit = call('POST', '/git/commits', (201,), json={
+        'message': 'Back up verified open-reader library registry in parts',
+        'tree': tree, 'parents': [head]})['sha']
+    call('PATCH', '/git/refs/' + ref, (200,), json={'sha': commit, 'force': False})
+
+
 def _remote_shared_registry(engine, owner, token, repo_names):
     """Private GitHub open-reader registry is the durable discovery index."""
     if WORKER_NAME not in repo_names:
@@ -1689,7 +1780,7 @@ def _remote_shared_registry(engine, owner, token, repo_names):
                            'a recognized archiver registry; refusing to overwrite it')
     if response.status_code != 200:
         raise RuntimeError(f'Cannot inspect GitHub open-reader registry: HTTP {response.status_code}')
-    raw = _repo_contents(engine, owner, token, WORKER_NAME, 'registry.json', ref=branch)
+    raw = _private_registry_bytes(engine, owner, token, branch)
     decoded = json.loads(raw)
     if (not isinstance(decoded, dict) or decoded.get('version') != SCHEMA or
             not isinstance(decoded.get('comics'), dict)):
@@ -1776,13 +1867,9 @@ def _checkpoint_shared_registry(engine, db, owner, token, registry, known_sha, o
     output = {'version':SCHEMA, 'worker_url':registry['worker_url'], 'comics':registry['comics']}
     data = canonical(output)
     if current_sha:
-        saved = _repo_contents(engine, owner, token, WORKER_NAME, 'registry.json', ref=branch)
+        saved = _private_registry_bytes(engine, owner, token, branch)
         if saved == data:
             return
-    payload = {'message':'Back up verified open-reader library registry',
-               'content':base64.b64encode(data).decode('ascii'), 'branch':branch}
-    if current_sha:
-        payload['sha'] = current_sha
     # A server error or dropped response does not prove a write failed. Read
     # back the branch before retrying; accept only exact desired bytes or the
     # original version. Never blindly overwrite a concurrently changed index.
@@ -1795,7 +1882,7 @@ def _checkpoint_shared_registry(engine, db, owner, token, registry, known_sha, o
         if check.status_code == 200 and not actual_sha:
             raise RuntimeError('GitHub registry returned no version token after uncertain write')
         if actual_sha:
-            actual = _repo_contents(engine, owner, token, WORKER_NAME, 'registry.json', ref=branch)
+            actual = _private_registry_bytes(engine, owner, token, branch)
             if actual == data:
                 return True
         if actual_sha != current_sha:
@@ -1804,6 +1891,25 @@ def _checkpoint_shared_registry(engine, db, owner, token, registry, known_sha, o
 
     import time
     print(f'open-reader: checkpointing private GitHub registry ({len(data):,} bytes)', flush=True)
+    def checkpoint_parts():
+        print('open-reader: checkpointing registry in bounded private GitHub blobs', flush=True)
+        try:
+            _registry_parts_commit(engine, owner, token, branch, current_sha, data)
+        except (RuntimeError, requests.Timeout, requests.ConnectionError):
+            if not inspect_after_error():
+                raise
+        if _private_registry_bytes(engine, owner, token, branch) != data:
+            raise RuntimeError('GitHub shared library index remote checksum mismatch')
+        print(f'open-reader: shared registry parts saved to private GitHub {owner}/{WORKER_NAME}', flush=True)
+
+    # Conservative application budget, not a claimed GitHub API limit.
+    if len(data) > PRIVATE_REGISTRY_PART_BYTES:
+        checkpoint_parts()
+        return
+    payload = {'message':'Back up verified open-reader library registry',
+               'content':base64.b64encode(data).decode('ascii'), 'branch':branch}
+    if current_sha:
+        payload['sha'] = current_sha
     for attempt in range(2):
         try:
             updated = engine.github_http('PUT', endpoint, token, json=payload)
@@ -1812,6 +1918,11 @@ def _checkpoint_shared_registry(engine, db, owner, token, registry, known_sha, o
             status = None
         if status in (200, 201):
             break
+        if status in (413, 422):
+            if inspect_after_error():
+                return
+            checkpoint_parts()
+            return
         if status not in (None, 500, 502, 503, 504):
             raise RuntimeError('GitHub could not checkpoint shared library index '
                                f'(HTTP {status}). Worker remains verified; rerun to retry.')
@@ -1831,7 +1942,7 @@ def _checkpoint_shared_registry(engine, db, owner, token, registry, known_sha, o
                 print('open-reader: registry fallback commit verified after uncertain response', flush=True)
                 return
             raise
-    verified = _repo_contents(engine, owner, token, WORKER_NAME, 'registry.json', ref=branch)
+    verified = _private_registry_bytes(engine, owner, token, branch)
     if verified != data:
         raise RuntimeError('GitHub shared library index remote checksum mismatch')
     print(f'open-reader: shared registry saved to private GitHub {owner}/{WORKER_NAME}',flush=True)
@@ -1996,7 +2107,3 @@ def publish(engine, db, *, dry_run=False):
         print(f'OPEN-READER URL: {url}', flush=True)
         print(f'COMPLETED: {len(registry["comics"])} comics are verified in one Worker.', flush=True)
         return url
-
-
-
-
