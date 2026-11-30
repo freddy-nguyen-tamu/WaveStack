@@ -362,7 +362,7 @@ def classify_browser_page(page) -> str | None:
     return None
 
 
-def visit_source_page(page, url, guard: SourceRequestGuard, *, visible=True, login_prompt=True):
+def visit_source_page(page, url, guard: SourceRequestGuard, *, visible=True, login_prompt=True, reuse_current=False):
     """Navigate normally; let a human handle access checks in a visible tab.
 
     HTTP 429 and long server-directed cooldowns remain hard stops. A browser
@@ -371,7 +371,9 @@ def visit_source_page(page, url, guard: SourceRequestGuard, *, visible=True, log
     """
     guard.before(url, operation="navigation")
     try:
-        response = page.goto(url, wait_until="domcontentloaded", timeout=50000)
+        from .browser_bridge import BridgePage
+        kwargs = {"reuse_current": True} if reuse_current and isinstance(page, BridgePage) else {}
+        response = page.goto(url, wait_until="domcontentloaded", timeout=50000, **kwargs)
     except Exception:
         # Some human-verification interstitials never finish DOMContentLoaded.
         # Let the human handle an actually visible challenge, but do not turn

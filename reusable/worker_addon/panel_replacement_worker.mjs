@@ -1,4 +1,4 @@
-
+import {logicalAsset,lookupChapter,streamedManifest} from './deployment_partitions.mjs';
 import { fableRoute } from './fable_worker.mjs';
 import { manualRoute } from './manual_import_worker.mjs';
 import { arcadeRoute } from './arcade_worker.mjs';
@@ -124,7 +124,7 @@ const images = {
 const isId = id => /^[a-f0-9]{20}$/.test(id||'');
 const feedRequest = req => new Request(new URL('/source-issues.json',req.url),{method:'GET'});
 async function baseCases(req,env) {
-  const response=await env.ASSETS.fetch(feedRequest(req));
+  const response=await logicalAsset(feedRequest(req),env);
   if(!response.ok) return {cases:[],resolved:new Set()};
   let data;
   try{data=await response.json()}catch{return {cases:[],resolved:new Set()}}
@@ -201,8 +201,21 @@ async function panelImage(req,env,id) {
   return new Response(obj.body,{headers:{'Content-Type':obj.httpMetadata?.contentType||'application/octet-stream','X-Content-Type-Options':'nosniff','Cache-Control':'public, max-age=60, must-revalidate','ETag':obj.httpEtag}});
 }
 async function decorateManifest(req,env) {
-  const original=await env.ASSETS.fetch(req);
+  const original=await logicalAsset(req,env);
   if(!original.ok || !env.PANEL_REPLACEMENTS)return original;
+  if(original.headers.get('X-Open-Reader-Sharded')==='1'){
+    const slug=new URL(req.url).pathname.split('/')[2];
+    const cases=(await casesAndHistory(req,env)).filter(x=>x.work_slug===slug);
+    if(!cases.length)return original;
+    const result=await streamedManifest(req,env,slug,async ch=>{
+      for(const c of cases){if(String(ch.id)!==String(c.episode_id))continue;const i=Number(c.panel)-1;
+        if(i<0||i>=ch.images.length)continue;const obj=await env.PANEL_REPLACEMENTS.head('panels/'+c.id);if(!obj)continue;
+        const repaired={...ch.images[i],url:'/api/panel-replacements/'+c.id+'?v='+esc(obj.customMetadata?.sha256||'new'),sha256:obj.customMetadata?.sha256||ch.images[i].sha256};
+        delete repaired.placeholder;delete repaired.confirmed_missing;ch.images[i]=repaired;
+      }
+    });
+    if(result){await original.body?.cancel();return result;}
+  }
   let m;
   try{m=await original.clone().json()}catch{return original}
   if(!Array.isArray(m?.chapters))return original;
@@ -417,8 +430,7 @@ async function archiveManifest(req,env,slug) {
   return Array.isArray(data?.chapters)?data:null;
 }
 async function locate(req,env,slug,chapter,index) {
-  const manifest=await archiveManifest(req,env,slug);
-  const row=manifest?.chapters.find(ch=>String(ch.id)===chapter);
+  const row=await lookupChapter(req,env,slug,chapter);
   const image=row?.images?.[index-1];
   const src=image?.github;
   // The source-confirmed missing position exists even when no bytes are saved.
@@ -445,8 +457,21 @@ async function getOverrides(env, fresh=false) {
   if(response.status===404){overridesMemo={time:Date.now(),value:{},blob:null};return overridesMemo.value;}
   if(!response.ok)throw new Error('Cannot read immutable GitHub override index: HTTP '+response.status);
   const meta=await response.json();
-  if(meta?.type!=='file' || typeof meta.sha!=='string' || typeof meta.content!=='string')throw new Error('Invalid overrides.json metadata');
-  const jsonText=decodeB64(meta.content);
+  if(meta?.type!=='file' || typeof meta.sha!=='string')throw new Error('Invalid overrides.json metadata');
+  let content=meta.content;
+  if(!content){
+    // Contents JSON omits bytes for larger files. Read the exact immutable blob,
+    // not a moving branch, so the subsequent compare-and-swap uses the same SHA.
+    if(!/^[a-f0-9]{40}$/.test(meta.sha))throw Error('Invalid override blob SHA');
+    const r=await gh(env,'GET','open-reader','overrides.json',{accept:'application/vnd.github.raw+json'});
+    if(!r.ok)throw Error('Cannot read large override index: HTTP '+r.status);
+    const raw=new Uint8Array(await r.arrayBuffer());
+    const prefix=new TextEncoder().encode(`blob ${raw.length}\0`), gitBytes=new Uint8Array(prefix.length+raw.length);
+    gitBytes.set(prefix);gitBytes.set(raw,prefix.length);
+    if(toHex(new Uint8Array(await crypto.subtle.digest('SHA-1',gitBytes)))!==meta.sha)throw Error('Override index changed during read; retry');
+    content=coverBase64(raw);
+  }
+  const jsonText=decodeB64(content);
   const bytes=Uint8Array.from(jsonText,x=>x.charCodeAt(0));
   const payload=JSON.parse(new TextDecoder().decode(bytes));
   if(!payload || payload.schema!=='reader-github-overrides-v1' || typeof payload.panels!=='object')throw new Error('Invalid override catalog');
@@ -583,8 +608,26 @@ async function uploadGithubImage(req,env,slug,chapter,index){
   }catch(e){return error('GitHub upload failed; original images were not altered: '+e.message,502)}
 }
 async function overlayGithubManifest(req,env){
-  const original=await env.ASSETS.fetch(req);
+  const original=await logicalAsset(req,env);
   if(!original.ok || !githubConfigured(env))return original;
+  if(original.headers.get('X-Open-Reader-Sharded')==='1'){
+    const slug=new URL(req.url).pathname.split('/')[2];
+    const hint=new URL(req.url).searchParams.get('refresh-repairs-for');
+    try{
+      const repair=hint&&/^[A-Za-z0-9_.-]{1,160}$/.test(hint)?await lookupChapter(req,env,slug,hint):null;
+      const overrides=await getOverrides(env,!!repair?.images?.some(im=>im?.placeholder===true));
+      if(!Object.keys(overrides).some(k=>k.startsWith(slug+':')))return original;
+      const result=await streamedManifest(req,env,slug,ch=>{
+        for(let i=0;i<ch.images.length;i++){
+          const entry=overrides[overrideKey(slug,String(ch.id),i+1)];if(!entry)continue;
+          if(!safeOverride(entry,slug,String(ch.id),i+1))throw Error('Invalid override index');
+          const url=`/api/github-image/${encodeURIComponent(slug)}/${encodeURIComponent(ch.id)}/${i+1}?v=${entry.sha256}`;
+          ch.images[i]=ch.images[i]?.placeholder===true?{url,sha256:entry.sha256,width:ch.images[i].width||1100,height:ch.images[i].height||1500,github:{repo:'open-reader',path:entry.path},recovered:true}:{...ch.images[i],url,sha256:entry.sha256};
+        }
+      });
+      if(result){await original.body?.cancel();return result;}
+    }catch(e){await original.body?.cancel();return error('Large manifest overlay unavailable: '+e.message,503);}
+  }
   let manifest;
   try{manifest=await original.clone().json()}catch{return original}
   if(!Array.isArray(manifest?.chapters))return original;
@@ -695,7 +738,7 @@ async function coverKnown(req,env,slug){
   if(/^import-[a-f0-9]{32}$/.test(slug)){
     const row=await env.JOURNEY_DB.prepare("SELECT status FROM manual_comics_v1 WHERE slug=?").bind(slug).first();return row?.status==='published';
   }
-  const r=await env.ASSETS.fetch(new Request(new URL('/library.json',req.url)));if(!r.ok)throw Error('Published library unavailable');const lib=await r.json();return Array.isArray(lib.comics)&&lib.comics.some(c=>c.slug===slug);
+  const r=await logicalAsset(new Request(new URL('/library.json',req.url)),env);if(!r.ok)throw Error('Published library unavailable');const lib=await r.json();return Array.isArray(lib.comics)&&lib.comics.some(c=>c.slug===slug);
 }
 async function comicArtworkRoute(req,env){
   const path=new URL(req.url).pathname;if(path!=='/api/comic-artwork'&&!path.startsWith('/api/comic-artwork/'))return null;
@@ -781,11 +824,7 @@ export default {
       return overlayGithubManifest(req,env);
     if(/^\/comics\/[^/]+\/manifest\.json$/.test(path) && req.method==='GET')return decorateManifest(req,env);
     if(req.method==='GET' && (path==='/' || path.endsWith('/') || path.endsWith('.html')))return renewIfNeeded(req,env,await htmlResponse(req,env));
-    return env.ASSETS.fetch(req);
+    return logicalAsset(req,env);
   },
   async scheduled(event,env,_ctx){try{const out=await archiveJourneyEvents(env,journeyArchiveRemote,event?.scheduledTime??Date.now());console.log("JOURNEY_ARCHIVE",out.archived,out.reason);}catch(e){const detail=String(e?.message||e);const safe=/^(?:Journey (?:history|archive)|GitHub App installation rejected credential:)/.test(detail)?detail.slice(0,180):"database or network error";console.error("JOURNEY_ARCHIVE_PAUSED",safe);throw Error("Journey archive paused; unverified events remain in D1");}}
 };
-
-
-
-

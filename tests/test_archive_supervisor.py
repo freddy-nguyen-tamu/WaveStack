@@ -48,10 +48,16 @@ class ArchiveSupervisorTests(unittest.TestCase):
         self.assertEqual(delays, [2, 300, 2, 300])
 
     def test_all_nonzero_exit_codes_except_interrupt_restart(self):
-        codes = [i for i in range(1, 256) if i not in run._RETRY_INTERRUPT_CODES and i != run._RETRY_RESET_BLOCKED_CODE]
+        codes = [i for i in range(1, 256) if i not in run._RETRY_INTERRUPT_CODES and i not in (run._RETRY_RESET_BLOCKED_CODE, run._RETRY_CAPACITY_BLOCKED_CODE)]
         seen, delays = self.run_codes([*codes, 0])
         self.assertEqual(len(seen), len(codes) + 1)
         self.assertEqual(len(delays), len(codes))
+
+    def test_capacity_block_is_not_retried(self):
+        seen=[]
+        with contextlib.redirect_stdout(io.StringIO()),self.assertRaises(SystemExit) as cm:
+            run._run_archive_retry_loop(['--resume'],call=lambda *a,**k:run._RETRY_CAPACITY_BLOCKED_CODE,sleep=seen.append)
+        self.assertEqual(cm.exception.code,run._RETRY_CAPACITY_BLOCKED_CODE);self.assertEqual(seen,[])
 
     def test_confirmed_gap_exit_is_not_retried_in_queue(self):
         seen=[]

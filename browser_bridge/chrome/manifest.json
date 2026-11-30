@@ -14,26 +14,10 @@
   ],
   "host_permissions": [
     "http://127.0.0.1:18765/*",
-    "https://hentairead.com/*",
-    "https://ww6.readchainsawman.com/*",
-    "https://comix.to/*",
-    "https://447.brittanyswrites.site/*",
-    "https://447.gentlegoodsstore.site/*",
-    "https://447.quietluxuryshop.site/*",
-    "https://cdn.readchainsawman.com/*",
-    "https://lov.markscorner.site/*",
-    "https://lov.meganwrites.site/*",
-    "https://lov.tylerspace.site/*",
-    "https://rxn.ashleywrites.site/*",
-    "https://rxn.cozycornerstories.site/*",
-    "https://rxn.gentlelivingnotes.site/*",
-    "https://rxn.lifebetweenlines.site/*",
-    "https://rxn.lifeinpixels.site/*",
-    "https://rxn.realtalkjournal.site/*",
-    "https://rxn.simplelivingshop.site/*",
-    "https://rxn.softstylemarket.site/*",
-    "https://rxn.softvisualstudio.site/*",
-    "https://rxn.visualstorystudio.site/*"
+    "https://mangadex.org/*",
+    "https://api.mangadex.org/*",
+    "https://uploads.mangadex.org/*",
+    "https://*.mangadex.network/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -44,11 +28,7 @@
   "content_scripts": [
     {
       "matches": [
-        "https://hentairead.com/hentai/bulmaxoolong/english/*",
-        "https://ww6.readchainsawman.com/chapter/chainsaw-man-colored-chapter-*",
-        "https://comix.to/title/81rl8-afterschool-military-activity/*",
-        "https://comix.to/title/221k2-hive/*",
-        "https://comix.to/title/mjlr0-sirens-lament/*"
+        "https://mangadex.org/chapter/*"
       ],
       "js": [
         "content.js"

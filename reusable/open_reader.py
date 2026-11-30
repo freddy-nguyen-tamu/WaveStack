@@ -21,6 +21,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from . import github_streaming
+from . import deployment_partitions as partitions
 from . import open_reader_verify_auth
 
 WORKER_NAME = 'open-reader'
@@ -339,8 +340,30 @@ def _volume_manifest_candidates(engine, owner, token, repos, page_projects, exis
             f'{engine.GITHUB_API}/repos/{owner}/{repo}/git/trees/main?recursive=1', token)
         if tree.status_code != 200:
             raise RuntimeError(f'Cannot inspect old archive {repo} tree: HTTP {tree.status_code}')
-        meta = [x['path'] for x in tree.json().get('tree', [])
-                if re.fullmatch(r'chapters/[^/]+/manifest\.json', x.get('path', ''))]
+        inventory = tree.json()
+        if inventory.get('truncated'):
+            base = f'{engine.GITHUB_API}/repos/{owner}/{repo}/git/trees/'
+            def children(ref):
+                result = engine.github_http('GET', base + quote(ref, safe=''), token)
+                if result.status_code != 200:
+                    raise RuntimeError(f'Cannot inspect archive subtree {repo}: HTTP {result.status_code}')
+                body = result.json()
+                if body.get('truncated') or not isinstance(body.get('tree'), list):
+                    raise RuntimeError(f'Incomplete archive subtree {repo}; refusing incomplete recovery')
+                return body['tree']
+            roots = [x for x in children('main') if x.get('path') == 'chapters' and x.get('type') == 'tree']
+            meta = []
+            for root in roots:
+                for chapter in children(root['sha']):
+                    if chapter.get('type') != 'tree': continue
+                    for item in children(chapter['sha']):
+                        if item.get('path') == 'manifest.json' and item.get('type') == 'blob':
+                            meta.append('chapters/' + chapter['path'] + '/manifest.json')
+        else:
+            if not isinstance(inventory.get('tree'), list):
+                raise RuntimeError(f'Invalid archive tree {repo}')
+            meta = [x['path'] for x in inventory['tree']
+                    if re.fullmatch(r'chapters/[^/]+/manifest\.json', x.get('path', ''))]
         if not meta:
             continue
         chapters = []
@@ -486,7 +509,9 @@ def _reader_hash(root):
     # Source-agnostic statistics implementation affects deployed frontend hash.
     for relative in ('reusable/open_reader_journey.py',
                      'reusable/open_reader_journey_ui.py',
-                     'reusable/worker_addon/journey_worker.mjs'):
+                     'reusable/worker_addon/journey_worker.mjs',
+                     'reusable/deployment_partitions.py',
+                     'reusable/worker_addon/deployment_partitions.mjs'):
         file=Path(__file__).parent.parent/relative
         if file.is_file(): files[relative]=sha(file.read_bytes())
     from .manual_import import hash_inputs
@@ -854,6 +879,7 @@ def _verification_assets(stage):
     A byte-for-byte verification of the assembled registry covers every part;
     do not download those same bytes again solely to verify individual shards.
     """
+    yield from partitions.logical_inventory(stage)
     index_path = stage / REGISTRY_INDEX
     if index_path.is_file():
         index = json.loads(index_path.read_text(encoding='utf-8'))
@@ -869,8 +895,10 @@ def _validate_worker_asset_sizes(stage):
     files = [p for p in Path(stage).rglob('*') if p.is_file()]
     oversized = [(p.relative_to(stage).as_posix(), p.stat().st_size) for p in files
                  if p.stat().st_size > WORKER_ASSET_MAX_BYTES]
+    if len(files) > partitions.ASSET_COUNT:
+        raise partitions.DeploymentCapacityBlocked(f'Cloudflare Workers Free static asset count {len(files):,} exceeds {partitions.ASSET_COUNT:,}; split hosting/storage is required. No deployment attempted.')
     if oversized:
-        raise RuntimeError('Cloudflare static asset size preflight failed: ' + '; '.join(
+        raise partitions.DeploymentCapacityBlocked('Cloudflare static asset size preflight failed: ' + '; '.join(
             f'{name} ({size/1048576:.2f} MiB)' for name, size in oversized))
     print(f'open-reader: static asset size preflight passed ({len(files)} files; '
           f'max allowed {WORKER_ASSET_MAX_BYTES/1048576:g} MiB per file).', flush=True)
@@ -1211,6 +1239,8 @@ def stage_worker_assets(root, registry, stage, *, partial_records=None):
     stage_arcade(root, stage)
     from .open_reader_fable import stage_assets as stage_fable
     stage_fable(root, stage)
+    partitions.stage_metadata(stage)
+    _validate_worker_asset_sizes(stage)
     return payload
 
 
@@ -1336,9 +1366,9 @@ def _verify_published(worker_url, staged, registry, *, verify_slugs=None,
         raise RuntimeError('Open Reader Worker health endpoint returned an invalid object')
     if health.get('script') != 'open-reader-panel-replacement-v1':
         raise PublishedAssetsStale('Open Reader Worker health endpoint returned an outdated script marker')
-    if (stage / 'upload-catalog.json').is_file() and not health.get('github_streaming_configured'):
+    if partitions.exists(stage, 'upload-catalog.json') and not health.get('github_streaming_configured'):
         raise RuntimeError('GitHub App credentials missing on Worker; preserving previous Cloudflare image volumes')
-    expected_feed = json.loads((stage / 'source-issues.json').read_text(encoding='utf-8'))
+    expected_feed = json.loads(partitions.logical_bytes(stage, 'source-issues.json'))
     source_ids = {c['id'] for c in expected_feed['cases']}
     live_feed = None
     github_replacements = None
@@ -1359,13 +1389,13 @@ def _verify_published(worker_url, staged, registry, *, verify_slugs=None,
 
     def validate_manifest(relative, deployed):
         """Allow a URL/hash rewrite only at a source-issue panel's exact slot."""
-        expected = json.loads((stage / relative).read_text(encoding='utf-8'))
+        expected = json.loads(partitions.logical_bytes(stage, relative))
         if canonical(expected) == canonical(deployed):
             return True
         # GitHub manual replacements may alter only the exact image revision
         # identified by an independently fetched, read-only overrides catalog.
         nonlocal github_replacements
-        if (stage / 'upload-catalog.json').is_file() and isinstance(deployed,dict):
+        if partitions.exists(stage, 'upload-catalog.json') and isinstance(deployed,dict):
             parts=Path(relative).parts
             if len(parts)==3 and parts[0]=='comics' and parts[2]=='manifest.json':
                 if github_replacements is None:
@@ -1539,7 +1569,7 @@ def _verify_published(worker_url, staged, registry, *, verify_slugs=None,
             raise error_type(f'Open Reader live URL is unavailable or outdated: {url} '
                              f'({problem}); refusing to claim deployment complete')
         print(f'open-reader: HTTP 200 + integrity OK {url}', flush=True)
-    if (stage / 'upload-catalog.json').is_file():
+    if partitions.exists(stage, 'upload-catalog.json'):
         # Inspect actual Worker -> private GitHub -> browser bytes BEFORE any
         # old Pages project could be considered redundant.
         found = {}
@@ -1713,6 +1743,9 @@ def _registry_parts_commit(engine, owner, token, branch, expected_sha, data):
     base = f'{engine.GITHUB_API}/repos/{owner}/{WORKER_NAME}'
     ref = 'heads/' + quote(branch, safe='/')
 
+    class BlobSizeRejected(RuntimeError):
+        pass
+
     def call(method, path, accepted, **kwargs):
         result = engine.github_http(method, base + path, token, **kwargs)
         if result.status_code not in accepted:
@@ -1721,7 +1754,11 @@ def _registry_parts_commit(engine, owner, token, branch, expected_sha, data):
                 detail = str(result.json().get('message', ''))[:300]
             except (ValueError, AttributeError):
                 detail = ''
-            raise RuntimeError(f'Private registry parts {method} {path}: HTTP {result.status_code} {detail}')
+            message = f'Private registry parts {method} {path}: HTTP {result.status_code} {detail}'
+            if path == '/git/blobs' and (result.status_code == 413 or
+                    (result.status_code == 422 and re.search(r'payload too large|request entity too large|size limit|(?:blob|file|content|request).{0,60}(?:too large|exceeds.{0,30}size)', detail, re.I))):
+                raise BlobSizeRejected(message)
+            raise RuntimeError(message)
         return result.json()
 
     head = call('GET', '/git/ref/' + ref, (200,))['object']['sha']
@@ -1743,10 +1780,22 @@ def _registry_parts_commit(engine, owner, token, branch, expected_sha, data):
         entries.append({'path': path, 'mode': '100644', 'type': 'blob', 'sha': blob})
         return blob
 
-    for offset in range(0, len(data), PRIVATE_REGISTRY_PART_BYTES):
-        chunk = data[offset:offset + PRIVATE_REGISTRY_PART_BYTES]
-        digest = add(f'private-registry-parts/part-{len(parts):06d}.bin', chunk)
+    budget = PRIVATE_REGISTRY_PART_BYTES
+    offset = 0
+    while offset < len(data):
+        chunk = data[offset:offset + budget]
+        try:
+            digest = add(f'private-registry-parts/part-{len(parts):06d}.bin', chunk)
+        except BlobSizeRejected:
+            # Resize only on positive size evidence, never on authorization,
+            # rate-limit, or unspecified validation errors. Retry the same bytes.
+            if len(chunk) <= 64 * 1024:
+                raise
+            budget = max(64 * 1024, len(chunk) // 2)
+            print(f'open-reader: provider rejected registry blob size; reducing to {budget:,} bytes', flush=True)
+            continue
         parts.append({'blob': digest, 'size': len(chunk), 'sha256': sha(chunk)})
+        offset += len(chunk)
     pointer = canonical({'format': PRIVATE_REGISTRY_FORMAT, 'version': SCHEMA,
                          'size': len(data), 'sha256': sha(data), 'parts': parts})
     add('registry.json', pointer)

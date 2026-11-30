@@ -1330,8 +1330,8 @@ def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=(
         if any(path.stat().st_size>CONFIG['github_max_file_bytes'] for path in paths):
             raise RuntimeError('Individual image exceeds GitHub file size limit; local files retained')
     staged_bytes = sum(path.stat().st_size for _, paths, _ in entries for path in paths)
-    if staged_bytes > github_push_payload_budget():
-        raise RuntimeError('GitHub batch exceeds safe 2 GiB push payload budget; files retained')
+    if staged_bytes > github_push_payload_budget() and len(entries)>1:
+        raise GitBatchTooLarge('GitHub batch exceeds safe 2 GiB push payload budget; files retained')
     first_chapter = chapter
     with tempfile.TemporaryDirectory(prefix='comic-git-') as tmp:
         work = Path(tmp)
@@ -1406,40 +1406,82 @@ def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=(
             manifest['remote_files'] = remote_paths
             atomic_json(manifest_path, manifest)
             expected_blobs[prefix + 'manifest.json'] = g('hash-object', '-w', str(manifest_path), cwd=work)
-        # One atomic index update instead of a process per image.
-        records = b''.join((f'100644 {obj}\t{path}'.encode('utf-8') + b'\0')
-                           for path, obj in expected_blobs.items())
-        staged = git_run(['git', 'update-index', '-z', '--index-info'], cwd=work, env=env,
-                                input=records, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if staged.returncode:
-            raise RuntimeError('Git batch index update failed: ' + staged.stderr.decode('utf-8', 'replace')[-900:])
-        tree = g('write-tree', '--missing-ok', cwd=work)
+        # Preserve the existing one-push fast path. An exceptional single
+        # chapter can exceed the push budget; publish its image-only commits
+        # first, then the manifest and README last. Discovery ignores folders
+        # without a manifest, and SQLite/local cleanup wait for final proof.
         env['GIT_AUTHOR_NAME'] = owner
         env['GIT_AUTHOR_EMAIL'] = f'{owner}@users.noreply.github.com'
         env['GIT_COMMITTER_NAME'] = owner
         env['GIT_COMMITTER_EMAIL'] = env['GIT_AUTHOR_EMAIL']
-        cp_args = ['git', 'commit-tree', tree, '-m', f'Archive {len(plans)} chapter(s): {first_chapter.label}']
-        if parent:
-            cp_args.extend(['-p', parent])
-        cp = subprocess.run(cp_args, env=env, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if cp.returncode:
-            raise RuntimeError('Could not build commit: ' + cp.stderr[-900:])
-        commit = cp.stdout.strip()
-        paced_push(db, repo)
-        start_push = time.monotonic()
-        event('GITHUB_PUSH_START', repo=repo, chapters=[ch.chapter_id for ch,_,_,_ in plans])
-        # An uncertain push response must not cause a duplicate or forced push.
-        try:
-            g('push', 'origin', f'{commit}:refs/heads/main', cwd=work)
-        except RuntimeError:
+        def push_objects(objects, message):
+            nonlocal parent
+            if parent:
+                g('read-tree', parent, cwd=work)
+            else:
+                g('read-tree', '--empty', cwd=work)
+            records = b''.join((f'100644 {obj}\t{path}'.encode('utf-8') + b'\0')
+                               for path, obj in objects.items())
+            staged = git_run(['git', 'update-index', '-z', '--index-info'], cwd=work, env=env,
+                                    input=records, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if staged.returncode:
+                raise RuntimeError('Git batch index update failed: ' + staged.stderr.decode('utf-8', 'replace')[-900:])
+            tree = g('write-tree', '--missing-ok', cwd=work)
+            cp_args = ['git', 'commit-tree', tree, '-m', message]
+            if parent: cp_args.extend(['-p', parent])
+            cp = subprocess.run(cp_args, env=env, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if cp.returncode: raise RuntimeError('Could not build commit: ' + cp.stderr[-900:])
+            commit = cp.stdout.strip()
+            paced_push(db, repo)
+            start_push = time.monotonic()
+            event('GITHUB_PUSH_START', repo=repo, chapters=[ch.chapter_id for ch,_,_,_ in plans])
+            try:
+                g('push', 'origin', f'{commit}:refs/heads/main', cwd=work)
+            except RuntimeError:
+                refs = g('ls-remote', 'origin', 'refs/heads/main', cwd=work)
+                if refs.split()[:1] != [commit]: raise
             refs = g('ls-remote', 'origin', 'refs/heads/main', cwd=work)
-            if refs.split()[:1] != [commit]:
-                raise
-        event('GITHUB_PUSH_COMPLETE', repo=repo, chapters=len(plans),
-              elapsed_seconds=round(time.monotonic() - start_push, 2))
-        refs = g('ls-remote', 'origin', 'refs/heads/main', cwd=work)
-        if not refs or refs.split()[0] != commit:
-            raise RuntimeError('Remote GitHub branch SHA mismatch; retaining local files')
+            if not refs or refs.split()[0] != commit:
+                raise RuntimeError('Remote GitHub branch SHA mismatch; retaining local files')
+            parent = commit
+            event('GITHUB_PUSH_COMPLETE', repo=repo, chapters=len(plans),
+                  elapsed_seconds=round(time.monotonic() - start_push, 2))
+            return commit
+
+        message = f'Archive {len(plans)} chapter(s): {first_chapter.label}'
+        split = staged_bytes > github_push_payload_budget()
+        if not split:
+            try:
+                commit = push_objects(expected_blobs, message)
+            except GitBatchTooLarge:
+                if len(entries)>1: raise
+                split = True
+        if split:
+            # Never overwrite an existing visible chapter piecemeal. Resume
+            # incomplete image-only commits, or allow an identical old manifest.
+            meta_paths = set(expected_blobs) - set(all_remote)
+            if parent:
+                old = g('ls-tree', '-r', parent, '--', *sorted(meta_paths - {'README.md'}), cwd=work)
+                if old:
+                    _verify_remote_chapter_tree(remote, env, parent, expected_blobs, sorted(prefixes))
+                    return parent, plans[0][3]
+            sizes = dict(zip(all_remote, (Path(path).stat().st_size for path in input_paths)))
+            budget = github_push_payload_budget()
+            def upload_images(paths):
+                try:
+                    push_objects({path: expected_blobs[path] for path in paths}, 'Stage incomplete chapter images')
+                except GitBatchTooLarge:
+                    if len(paths)==1: raise
+                    mid = len(paths)//2
+                    event('GITHUB_CHAPTER_PART_SCALE_DOWN', repo=repo, images=len(paths), next_images=mid)
+                    upload_images(paths[:mid]); upload_images(paths[mid:])
+            group=[]; size=0
+            for path in all_remote:
+                if group and size+sizes[path]>budget:
+                    upload_images(group);group=[];size=0
+                group.append(path);size+=sizes[path]
+            if group: upload_images(group)
+            commit = push_objects({path: expected_blobs[path] for path in sorted(meta_paths)}, message)
         start_verify = time.monotonic()
         checked = _verify_remote_chapter_tree(remote, env, commit, expected_blobs, sorted(prefixes))
         for chapter, _, _, paths in plans:
@@ -1780,7 +1822,14 @@ def acquire_chapter(context, chapter: Chapter, storage: Path, config=CONFIG, gua
         before = getattr(ADAPTER, 'before_chapter_visit', None)
         if callable(before):
             before(page, chapter.url)
-        visit_source_page(page, chapter.url, guard, visible=visible) if guard else page.goto(chapter.url, wait_until="domcontentloaded", timeout=50000)
+        # Normal acquisition can reuse the already-open reader after catalog
+        # discovery. Explicit recovery reloads elsewhere remain unchanged.
+        if guard:
+            visit_source_page(page, chapter.url, guard, visible=visible, reuse_current=True)
+        else:
+            from .browser_bridge import BridgePage
+            options = {'reuse_current': True} if isinstance(page, BridgePage) else {}
+            page.goto(chapter.url, wait_until="domcontentloaded", timeout=50000, **options)
         after = getattr(ADAPTER, 'after_chapter_visit', None)
         if callable(after):
             after(page, chapter.url)
@@ -2197,8 +2246,7 @@ def _archive_run_once(db, source_html: Path | None, source_url: str | None, max_
                 event("CHAPTER_SIZE_PLAN", chapter=ch.chapter_id, image_bytes=total,
                       images=len(files), github_preferred_push_mib=CONFIG["max_push_mib"])
                 if total > batch_cap:
-                    raise RuntimeError("Chapter exceeds conservative maximum single-push budget; "
-                                       "safe multi-commit chunking is not yet implemented. Files retained.")
+                    event('GITHUB_CHAPTER_PARTITION_REQUIRED', chapter=ch.chapter_id, image_bytes=total)
                 oversize = [f.name for f in files if f.stat().st_size > PAGES_LIMIT]
                 if oversize:
                     event("CLOUDFLARE_UNPUBLISHABLE_ASSET", chapter=ch.chapter_id, assets=oversize)
@@ -2701,6 +2749,16 @@ def cloudflare_pages_url(project, deploy_stdout=""):
 
 
 def deploy_cloudflare_assets(db, project_name, assets_dir, mode="pages"):
+    # Legacy Pages/asset-only Workers also need a complete preflight, before
+    # creating projects or invoking Wrangler. Keep the old publication intact.
+    from .deployment_partitions import DeploymentCapacityBlocked
+    files = [p for p in Path(assets_dir).rglob('*') if p.is_file()]
+    limit = CONFIG['cloudflare_project_max_files']
+    if len(files) > limit:
+        raise DeploymentCapacityBlocked(f'{project_name}: {len(files):,} static files exceed the {limit:,} limit; use shared GitHub streaming or partition the volume.')
+    oversized = [p for p in files if p.stat().st_size > CONFIG['cloudflare_max_file_bytes']]
+    if oversized:
+        raise DeploymentCapacityBlocked(f'{project_name}: static file exceeds Cloudflare size limit: {oversized[0].name}; use a supported serving method.')
     if mode == "pages":
         project = ensure_cloudflare_pages_project(project_name, db)
         p = npx_wrangler(["pages", "deploy", str(assets_dir), "--project-name", project_name, "--branch", "main"], progress_label=f"Cloudflare Pages upload: {project_name}")
@@ -3205,12 +3263,14 @@ def deploy_run(db, mode='shared-worker', update_scope='full'):
         print(f'Cloudflare volume {repo}: preparing full, checksum-verified GitHub asset set...', flush=True)
         estimated_files = sum(len(json.loads(r["pages_json"])["images"]) for r in rows)
         if estimated_files > CONFIG["cloudflare_project_max_files"]:
-            raise RuntimeError(f"{project}: Cloudflare file limit exceeded. Split this repo's assets before deploy.")
+            from .deployment_partitions import DeploymentCapacityBlocked
+            raise DeploymentCapacityBlocked(f"{project}: Cloudflare file limit exceeded. Split this repo's assets before deploy.")
         with tempfile.TemporaryDirectory(prefix="comic-cloudflare-volume-") as tmp:
             root = Path(tmp)
             copied = _fetch_verified_files(db, rows, root, owner)
             if any(p.stat().st_size > PAGES_LIMIT for p, _, _ in copied):
-                raise RuntimeError(f"{project}: image over 25 MiB. A different serving method is required; refusing incomplete publication.")
+                from .deployment_partitions import DeploymentCapacityBlocked
+                raise DeploymentCapacityBlocked(f"{project}: image over 25 MiB. A different serving method is required; refusing incomplete publication.")
             event("CLOUDFLARE_DEPLOY_START", project=project, files=len(copied))
             url = deploy_cloudflare_assets(db, project, root, mode=mode)
             # Check one published image for byte integrity and availability.

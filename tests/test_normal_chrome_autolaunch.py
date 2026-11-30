@@ -68,6 +68,22 @@ class AutoNormalChromeTests(unittest.TestCase):
             ctx.pages[0].goto(SITE)
             rpc.assert_called_once_with('navigate', {'url': SITE}, timeout=100)
 
+    def test_paired_script_startup_and_normal_acquisition_reuse_without_reload(self):
+        from reusable.browser_bridge import BridgeContext, BrowserBridgeError
+        b=LocalBridge(SITE, initial_chapter_url=SITE)
+        b.tab_url=SITE; b.tab_id=7; b.startup_document_paired=True
+        page=BridgeContext(b, [], []).pages[0]
+        receipt={'url':SITE,'status':200,'tab_id':7,'reused_current':True}
+        with patch.object(b,'rpc',return_value=receipt) as rpc:
+            page.goto(SITE)
+            page.goto(SITE,reuse_current=True)
+            self.assertEqual([c.args[1] for c in rpc.call_args_list],
+                             [{'url':SITE,'reuse_current':True}]*2)
+            page.goto(SITE) # explicit recovery still reloads
+            self.assertEqual(rpc.call_args.args[1],{'url':SITE})
+        with patch.object(b,'rpc',return_value=dict(receipt,tab_id=8)):
+            with self.assertRaises(BrowserBridgeError): page.goto(SITE,reuse_current=True)
+
     def test_unverified_or_different_startup_still_navigates(self):
         from reusable.browser_bridge import BridgeContext
         for verified, requested in ((False,SITE),(True,SITE+'other')):

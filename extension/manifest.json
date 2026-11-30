@@ -9,11 +9,7 @@
   "content_scripts": [
     {
       "matches": [
-        "https://hentairead.com/hentai/bulmaxoolong/english/*",
-        "https://ww6.readchainsawman.com/chapter/chainsaw-man-colored-chapter-*",
-        "https://comix.to/title/81rl8-afterschool-military-activity/*",
-        "https://comix.to/title/221k2-hive/*",
-        "https://comix.to/title/mjlr0-sirens-lament/*"
+        "https://mangadex.org/chapter/*"
       ],
       "js": [
         "content.js"

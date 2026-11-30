@@ -1,3 +1,4 @@
+import {lookupChapter} from './deployment_partitions.mjs';
 import { isManualSlug, manualChapterPublished } from './manual_import_worker.mjs';
 /* Provider-independent Open Reader visit statistics.
  * Persistent D1 records; IP details visible only to the existing reader admin.
@@ -56,13 +57,7 @@ const bad = (s,n=400) => new Response(JSON.stringify({ok:false,error:s}),{status
 const result = (data,n=200) => new Response(JSON.stringify(data),{status:n,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'private,no-store','X-Content-Type-Options':'nosniff'}});
 async function chapterIsPublished(req,env,slug,chapter){
  if(isManualSlug(slug))return manualChapterPublished(env,slug,chapter);
- const url=new URL('/comics/'+slug+'/manifest.json',req.url);
- const r=await env.ASSETS.fetch(new Request(url,{method:'GET'}));
- if(!r.ok)return false;
- try{
-  const data=await r.json();
-  return Array.isArray(data.chapters) && data.chapters.some(c=>String(c?.id)===chapter && Array.isArray(c.images) && c.images.length>0);
- }catch{return false;}
+ try{const data=await lookupChapter(req,env,slug,chapter);return !!data?.images?.length;}catch{return false;}
 }
 async function track(req,env){
  if(req.headers.get('Origin')!==new URL(req.url).origin)return bad('Same-origin required',403);

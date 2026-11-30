@@ -1,6 +1,3 @@
-
-
-
 /* One selected real browser tab + authenticated loopback Python. No automation stealth. */
 let state = null;
 let polling = false;
@@ -29,7 +26,7 @@ async function directTabCommand(id, payload) {
   while(Date.now()<end) {
     try {
       const tab=await tabsGet(id);
-      if(!sourceMatches(tab.url) || tab.status==='loading') {
+      if(!(await readyManagedDocument(tab))) {
         await sleep(250); continue;
       }
       const target={tabId:id};
@@ -796,7 +793,35 @@ async function tabInfo() {
 const canonicalPage = value => {
   try { const u = new URL(value); u.hash = ''; return u.href; } catch { return ''; }
 };
-async function waitContent(timeoutMs=85000, targetUrl='') {
+// Tab loading includes images, analytics and other subresources. It is not
+// document readiness. Check the actual committed top frame without changing it.
+async function committedDocument(tab, expected='') {
+  if (!tab || tab.pendingUrl || !sourceMatches(tab.url) ||
+      (expected && canonicalPage(tab.url)!==canonicalPage(expected)) ||
+      !chrome.scripting?.executeScript) return null;
+  try {
+    const reply=await checkedIO(chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>({
+      url:location.href, ready:document.readyState,
+      timeOrigin:performance.timeOrigin, hasBody:!!document.body
+    })}), 'inspect committed reader document', 5000);
+    const top=reply?.[0], doc=top?.result;
+    if (!doc || (top.frameId!==undefined && top.frameId!==0) ||
+        canonicalPage(doc.url)!==canonicalPage(tab.url)) return null;
+    const after=await checkedIO(tabsGet(tab.id),'verify committed reader tab',5000);
+    if (!after || after.id!==tab.id || after.pendingUrl ||
+        canonicalPage(after.url)!==canonicalPage(tab.url)) return null;
+    const identity=top.documentId || (Number.isFinite(doc.timeOrigin) ? String(doc.timeOrigin) : '');
+    if (!identity) return null;
+    return {identity,ready:doc.hasBody===true && ['interactive','complete'].includes(doc.ready)};
+  } catch(e) { return null; }
+}
+async function readyManagedDocument(tab, expected='') {
+  if (!tab || tab.pendingUrl || !sourceMatches(tab.url) ||
+      (expected && canonicalPage(tab.url)!==canonicalPage(expected))) return false;
+  if (tab.status!=='loading') return true;
+  return (await committedDocument(tab,expected))?.ready===true;
+}
+async function waitContent(timeoutMs=85000, targetUrl='', previousDocument='') {
   const until=Date.now()+timeoutMs;
   const wanted=canonicalPage(targetUrl);
   let lastInject=0;
@@ -805,23 +830,35 @@ async function waitContent(timeoutMs=85000, targetUrl='') {
     let tab;
     try {tab=await tabInfo();}
     catch(e) {lastProblem=String(e);await sleep(350);continue;}
-    // Wait until Chrome has reached the requested URL and its new document is
-    // no longer loading, before injecting code into that document.
+    // Require a committed destination. Outstanding subresources may keep the
+    // tab spinner active long after DOMContentLoaded.
     if (wanted && canonicalPage(tab.url)!==wanted) {
       await sleep(250);continue;
     }
-    if (tab.status==='loading') {await sleep(250);continue;}
+    if (previousDocument) {
+      const doc=await committedDocument(tab,wanted);
+      if(!doc?.ready || doc.identity===previousDocument) {await sleep(250);continue;}
+    } else if (!(await readyManagedDocument(tab,wanted))) {await sleep(250);continue;}
     try {
-      const response=await send(state.tabId,{type:'PING'});
+      const response=await checkedIO(send(state.tabId,{type:'PING'}),'destination document PING',5000);
       if (response?.ok && response.bridgeContentProtocol===6 &&
           sourceMatches(response.url) &&
           (!wanted || canonicalPage(response.url)===wanted) &&
-          canonicalPage(response.url)===canonicalPage(tab.url)) return {...response,
-            tab_id:tab.id, tab_title:String(tab.title||'').slice(0,200)};
+          canonicalPage(response.url)===canonicalPage(tab.url)) {
+        const after=await checkedIO(tabsGet(tab.id),'verify destination after PING',5000);
+        if(state?.tabId===tab.id && !after.pendingUrl && canonicalPage(after.url)===canonicalPage(response.url)) {
+          if(previousDocument) {
+            const fresh=await committedDocument(after,wanted);
+            if(!fresh?.ready || fresh.identity===previousDocument) {await sleep(250);continue;}
+          }
+          if(after.status==='loading') console.info('COMIC_BRIDGE_DOM_READY_WITH_PENDING_RESOURCES tab_id='+tab.id);
+          return {...response,tab_id:tab.id,tab_title:String(after.title||'').slice(0,200)};
+        }
+      }
       lastProblem='Content-script PING belongs to a different document or old protocol';
     } catch(e) {lastProblem=String(e);}
     // Initial injection may race with commit; permit further attempts after
-    // the destination reports complete, instead of trying exactly once.
+    // the destination DOM is ready, instead of trying exactly once.
     if (Date.now()-lastInject >= 1200) {
       lastInject=Date.now();
       try {
@@ -888,7 +925,7 @@ async function recycleManagedChapterTab() {
       +'reload, or second SCROLL attempted. '+failures.join('; ').slice(0,250));
   const current=await checkedIO(tabsGet(tabId),'verify existing tab after PING',5000);
   if (!current || state.tabId!==tabId || !sourceMatches(current.url) ||
-      canonicalPage(current.url)!==canonicalPage(original.url) || current.status==='loading')
+      canonicalPage(current.url)!==canonicalPage(original.url) || !(await readyManagedDocument(current,original.url)))
     throw Error('Managed tab navigated while recovering; refusing unverified scroll restart');
   console.info('COMIC_BRIDGE_SAME_TAB_RESYNCHRONIZED: tab_id='+tabId);
   return {transport_reset:true,tab_id:tabId,url:current.url,
@@ -926,11 +963,11 @@ function scriptCapabilities() {
 let orderedDomPlan=null;
 async function orderedDomCommand(action,payload,tab) {
   const tabId=state.tabId, expected=canonicalPage(payload.url), target={tabId};
-  if(!expected || !sourceMatches(expected) || new URL(expected).origin!==new URL(tab.url).origin || tab.status==='loading')
+  if(!expected || !sourceMatches(expected) || new URL(expected).origin!==new URL(tab.url).origin || !(await readyManagedDocument(tab)))
     throw Error('ORDERED_DOM: unexpected managed document');
   const checkTab=async()=>{
     const t=await checkedIO(tabsGet(tabId),'ordered DOM tab',5000);
-    if(state?.tabId!==tabId || t.status==='loading' || !sourceMatches(t.url) ||
+    if(state?.tabId!==tabId || !(await readyManagedDocument(t)) || !sourceMatches(t.url) ||
        new URL(t.url).origin!==new URL(expected).origin || t.pendingUrl)
       throw Error('ORDERED_DOM: managed document changed');
   };
@@ -1286,8 +1323,7 @@ async function nativeChapterCommand(action,payload,tab) {
   const documentError=(phase,t)=>Error('SCRIPT_DOWNLOAD: chapter document changed ('+phase+
     '; expected='+expected+'; actual='+canonicalPage(t?.url)+'; status='+String(t?.status||'unknown')+
     '; pending='+canonicalPage(t?.pendingUrl)+')');
-  const isReady=t=>!!t && state?.tabId===tabId && canonicalPage(t.url)===expected &&
-    (!t.pendingUrl || canonicalPage(t.pendingUrl)===expected) && t.status!=='loading';
+  const isReady=async t=>!!t && state?.tabId===tabId && await readyManagedDocument(t,expected);
   if(!expected || !sourceMatches(expected)) throw documentError('invalid requested chapter',tab);
   // Only wait for a navigation to the exact expected chapter. This is a
   // bounded read-only readiness check: no extra navigation, reload or action.
@@ -1295,18 +1331,18 @@ async function nativeChapterCommand(action,payload,tab) {
     (t.pendingUrl ? canonicalPage(t.pendingUrl)===expected :
       canonicalPage(t.url)===expected && t.status==='loading');
   const deadline=Date.now()+12000;
-  while(!isReady(tab) && waitingForExpected(tab) && Date.now()<deadline) {
+  while(!(await isReady(tab)) && waitingForExpected(tab) && Date.now()<deadline) {
     await sleep(250);
     tab=await checkedIO(tabsGet(tabId),'wait for requested chapter document',5000);
   }
-  if(!isReady(tab)) {
+  if(!(await isReady(tab))) {
     if(waitingForExpected(tab)) throw Error('Selected-tab browser API stalled: requested chapter still loading before '+action);
     throw documentError('before '+action,tab);
   }
   const target={tabId};
   const verify=async()=>{
     const after=await checkedIO(tabsGet(tabId),'native download document',5000);
-    if(!isReady(after)) throw documentError('after '+action,after);
+    if(!(await isReady(after))) throw documentError('after '+action,after);
   };
   if(action==='script_resource_prepare') {
     await checkedIO(attachSelectedTab(),'attach normal reader response observer',10000);
@@ -1508,7 +1544,7 @@ async function execute(job) {
     const navigation=action==='catalog_navigate_button';
     const tabId=state.tabId;
     const before=await checkedIO(tabsGet(tabId),'catalog document',5000);
-    if (!sourceMatches(before.url) || before.status==='loading' ||
+    if (!(await readyManagedDocument(before,payload.url)) ||
         canonicalPage(before.url)!==canonicalPage(payload.url)) throw Error('Catalog document changed');
     const selector=payload.selector, text=payload.text;
     if (typeof selector!=='string' || !selector.length || selector.length>240 ||
@@ -1539,12 +1575,29 @@ async function execute(job) {
     const current=new URL((await tabsGet(state.tabId)).url);
     if (!sourceMatches(desired.href) || desired.host !== current.host)
       throw Error('Cross-site navigation refused');
+    if(payload.reuse_current===true) {
+      if(canonicalPage(desired.href)!==canonicalPage(current.href))
+        throw Error('Startup reuse refused: managed chapter changed');
+      const result=await waitContent(30000,desired.href);
+      console.info('COMIC_BRIDGE_STARTUP_DOCUMENT_REUSED tab_id='+result.tab_id);
+      return {url:result.url,status:200,tab_id:result.tab_id,tab_title:result.tab_title,reused_current:true};
+    }
     await cleanupArchiverTabs(state.tabId,current.href);
     clearImageMemory();
     nativeChapterPlan=null;orderedDomPlan=null;
+    let previousDocument='';
     if (desired.href !== current.href) {
       await tabsUpdate(state.tabId,{url:desired.href});
+    } else if (chrome.scripting?.executeScript) {
+      // Explicit recovery still requires a NEW document. The Chrome spinner
+      // is not proof of document replacement and may never report complete.
+      const tabId=state.tabId;
+      const before=await committedDocument(await tabsGet(tabId),current.href);
+      if(!before?.identity) throw Error('Same-URL recovery: cannot identify old document safely');
+      previousDocument=before.identity;
+      await checkedIO(call(chrome.tabs,'reload',tabId,{bypassCache:false}),'reload managed reader',10000);
     } else {
+      // Firefox fallback retains its existing load-event contract.
       // A recovery reload must create a NEW document even at the SAME URL.
       // The prior no-op reused a stalled content script forever. Observe the
       // loading->complete transition; a same-URL PING alone is not proof.
@@ -1569,7 +1622,7 @@ async function execute(job) {
       await Promise.all([completed,call(chrome.tabs,'reload',tabId,{bypassCache:false})]);
     }
     // Never accept the old chapter's receiver while navigation commits.
-    const result=await waitContent(85000, desired.href);
+    const result=await waitContent(85000, desired.href, previousDocument);
     await cleanupArchiverTabs(state.tabId,current.href);
     return {url:result.url,status:200,tab_id:result.tab_id,tab_title:result.tab_title};
   }
@@ -1812,7 +1865,7 @@ async function execute(job) {
     // is not proof the page stopped moving: query this same ID read-only.
     const tabId=state.tabId;
     const before=await checkedIO(tabsGet(tabId),'inspect scroll owner',5000);
-    if (!before || !sourceMatches(before.url) || before.status==='loading')
+    if (!(await readyManagedDocument(before)))
       throw Error('SCROLL_NOT_READY: current chapter tab is not ready');
     const commandId=Date.now().toString(36)+'-'+(++scrollCommandSequence).toString(36);
     const request={type:'SCROLL',payload:{command_id:commandId}};
@@ -1844,7 +1897,7 @@ async function execute(job) {
         if (valid(receipt)) {
           const after=await checkedIO(tabsGet(tabId),'verify scroll document',5000);
           if (state.tabId!==tabId || canonicalPage(after.url)!==canonicalPage(before.url) ||
-              after.status==='loading') throw Error('SCROLL_DOCUMENT_CHANGED: refusing stale receipt');
+              !(await readyManagedDocument(after,before.url))) throw Error('SCROLL_DOCUMENT_CHANGED: refusing stale receipt');
           console.info('COMIC_BRIDGE_SCROLL_ACK_RECOVERED command_id='+commandId);
           return receipt.move;
         }
@@ -1890,7 +1943,7 @@ async function execute(job) {
     // This command targets one absolute ordinal, not forward scroll or nav.
     console.warn('Comic Bridge: recovery injection stalled; trying existing tab listener once');
     const tab=await checkedIO(tabsGet(state.tabId),'inspect managed tab for image recovery',5000);
-    if(!sourceMatches(tab.url) || tab.status==='loading') throw error;
+    if(!(await readyManagedDocument(tab))) throw error;
     result=await checkedIO(sendRaw(state.tabId,{type,payload:commandPayload}),
       'recover_image existing-listener fallback', 8500);
   }
@@ -1921,7 +1974,7 @@ async function execute(job) {
     }
     if(state.tabId!==recoveryTabId) throw Error('RECOVERY_DOCUMENT_CHANGED: managed tab changed');
     const after=await checkedIO(tabsGet(recoveryTabId),'verify lazy recovery document',5000);
-    if(canonicalPage(after.url)!==chapter || after.status==='loading') throw Error('RECOVERY_DOCUMENT_CHANGED: chapter changed');
+    if(!(await readyManagedDocument(after,chapter))) throw Error('RECOVERY_DOCUMENT_CHANGED: chapter changed');
     console.info('COMIC_BRIDGE_LAZY_RECOVERY_RESULT key='+payload.key+' loaded='+result.loaded);
   }
   if (result?.error) throw Error(result.error);
@@ -2249,7 +2302,7 @@ async function workLoop() {
       }
       let response;
       try {
-        if(command.action==='navigate') {
+        if(command.action==='navigate' && command.payload?.reuse_current!==true) {
           dialogNavigationInFlight=true;
           handledNavigationDialogs=0;
           // Best-effort: the existing debugger also observes JS dialogs.
@@ -2296,12 +2349,3 @@ chrome.runtime.onMessage.addListener((m,_sender,respond) => {
       capture:captureDiagnostics()});
   }
 });
-
-
-
-
-
-
-
-
-

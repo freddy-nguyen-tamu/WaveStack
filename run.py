@@ -567,6 +567,7 @@ _RETRY_MANUAL_STOP_CODE = 76
 _RETRY_DEFERRED_CODE = 77
 # Explicit safety conflict during a one-time repository replacement.
 _RETRY_RESET_BLOCKED_CODE = 78
+_RETRY_CAPACITY_BLOCKED_CODE = 79
 # Windows console interruption may be reported as signed or unsigned NTSTATUS.
 _RETRY_INTERRUPT_CODES = {130, -2, -1073741510, 3221225786}
 
@@ -583,6 +584,10 @@ def _archive_retry_child(args):
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except Exception as exc:
+        from reusable.deployment_partitions import DeploymentCapacityBlocked
+        if isinstance(exc, DeploymentCapacityBlocked):
+            print("DEPLOYMENT_CAPACITY_BLOCKED: "+str(exc),file=sys.stderr,flush=True)
+            raise SystemExit(_RETRY_CAPACITY_BLOCKED_CODE) from exc
         from reusable.source_replacement import SourceReplacementBlocked
         if isinstance(exc, SourceReplacementBlocked):
             print(str(exc),file=sys.stderr,flush=True)
@@ -631,7 +636,7 @@ def _run_archive_retry_loop(args, *, call=None, sleep=None):
     current = list(args)
     attempt = 0
     print('ARCHIVE_AUTO_RETRY_ENABLED: every failed archive child restarts automatically; '
-          'success, Ctrl+C or a source-replacement safety conflict stops the supervisor.', flush=True)
+          'success, Ctrl+C, a source-replacement conflict or a deterministic deployment capacity block stops the supervisor.', flush=True)
     while True:
         try:
             code = call([sys.executable, '-u', str(ROOT / 'run.py'),
@@ -647,6 +652,9 @@ def _run_archive_retry_loop(args, *, call=None, sleep=None):
             # whether an explicitly authorized shutdown may be scheduled.
             return
         if code == _RETRY_DEFERRED_CODE and '--require-complete' in current:
+            raise SystemExit(code)
+        if code == _RETRY_CAPACITY_BLOCKED_CODE:
+            print("ARCHIVE_RETRY_STOPPED: deterministic deployment capacity limit; checkpoints retained.",flush=True)
             raise SystemExit(code)
         if code == _RETRY_RESET_BLOCKED_CODE:
             print('ARCHIVE_RETRY_STOPPED: source replacement safety conflict; inspect the preceding error.',flush=True)

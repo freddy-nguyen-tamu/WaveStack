@@ -1,4 +1,3 @@
-
 """Independent staged arcade pages; no comic library changes."""
 import json, shutil, re
 from pathlib import Path
@@ -126,6 +125,4 @@ def stage_cloudflare_discs(root,stage,games):
             dest=Path(stage)/'arcade-disc'/f['sha']/f['name'];dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(raw)
         if whole.hexdigest()!=game['disc']['sha']:raise RuntimeError('Whole disc integrity mismatch')
         print(f"ARCADE CLOUDFLARE STATIC ASSETS: {game['id']} — {len(parts)} verified parts, {game['disc']['size']/1048576:.1f} MiB",flush=True)
-    if sum(1 for p in Path(stage).rglob('*') if p.is_file())>20000:
-        raise RuntimeError('Cloudflare Workers Free static asset count would exceed 20,000')
-
+    # The complete staged asset count is checked after reader deduplication.

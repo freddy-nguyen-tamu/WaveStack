@@ -7,7 +7,7 @@ const src=fs.readFileSync(path.resolve(__dirname,'../reusable/browser_bridge_ext
 async function scenario({needsInjection=false}={}) {
   const chapter=n=>`https://reader.example.test/webtoon/sample/chapter-${n}/`;
   const grant='https://reader.example.test/webtoon/sample/*';
-  let url=chapter(1),loading=false,receiverAlive=false;
+  let url=chapter(1),loading=false,receiverAlive=false,documentGeneration=1;
   let scriptInjected=0,directExecuted=0, bootstrap=0,hello=0, reloads=0;
   const updatedListeners=new Set();
   let tabId=7,alarmReady=false;
@@ -23,19 +23,19 @@ async function scenario({needsInjection=false}={}) {
       onUpdated:{addListener(fn){updatedListeners.add(fn);},removeListener(fn){updatedListeners.delete(fn);}},
       reload(id,opts,cb){
         assert.equal(id,tabId);assert.equal(opts.bypassCache,false);reloads++;
-        setTimeout(()=>{loading=true; for(const fn of updatedListeners)fn(tabId,{status:'loading'});
-          setTimeout(()=>{loading=false;for(const fn of updatedListeners)fn(tabId,{status:'complete'});},8);},5);
+        setTimeout(()=>{loading=true; documentGeneration++; for(const fn of updatedListeners)fn(tabId,{status:'loading'});},5); // never reaches complete
         cb();
       },
       get(id,cb){assert.equal(id,tabId);cb({id,url,status:loading?'loading':'complete',active:true,windowId:1});},
       query(_x,cb){cb([{id:tabId,url,status:'complete',active:true}]);},
-      update(_id,change,cb){url=change.url;loading=true;receiverAlive=false;cb({id:tabId,url,status:'loading'});
-        setTimeout(()=>{loading=false;},30);},
+      update(_id,change,cb){url=change.url;documentGeneration++;loading=true;receiverAlive=false;cb({id:tabId,url,status:'loading'});
+        /* background resources remain pending indefinitely */},
       sendMessage(){throw Error('Could not establish connection. Receiving end does not exist.');},
     },
     scripting:{async executeScript({target,files,func,args}){
       assert.equal(target.tabId,tabId);
       if(files){assert.deepEqual(Array.from(files),['content.js']);scriptInjected++;return [];}
+      if(!args) return [{frameId:0,documentId:'doc-'+documentGeneration,result:{url,ready:'interactive',timeOrigin:documentGeneration,hasBody:true}}];
       directExecuted++;
       // Simulates a freshly navigated document whose content handler has not loaded.
       if(needsInjection && scriptInjected===0)
@@ -83,9 +83,13 @@ async function scenario({needsInjection=false}={}) {
     const snapshot=await sandbox.__testBridge.execute({action:'snapshot',payload:{reader_selectors:['.reading-content']}});
     assert.equal(snapshot.url,chapter(n),'must execute against NEW document');
   }
+  const reuse=await sandbox.__testBridge.execute({action:'navigate',payload:{url:chapter(4),reuse_current:true}});
+  assert.equal(reuse.reused_current,true);assert.equal(reloads,0);
+  const oldGeneration=documentGeneration;
   const same=await sandbox.__testBridge.execute({action:'navigate',payload:{url:chapter(4)}});
   assert.equal(same.url,chapter(4));
   assert.equal(reloads,1,'same-URL navigation must do a real reload');
+  assert.ok(documentGeneration>oldGeneration);assert.equal(loading,true,'reload succeeded without tab complete');
   assert.ok(directExecuted>=6, 'one direct command per navigation and snapshot');
   assert.equal(scriptInjected,needsInjection ? 1 : 0,
     'inject once only when a new document lacks the handler; never on every chapter');

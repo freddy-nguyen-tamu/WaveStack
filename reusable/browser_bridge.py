@@ -1,4 +1,3 @@
-
 """Paired, loopback-only WebExtension transport for an already-open normal browser.
 
 The Python bridge never controls a browser through WebDriver or CDP. A separate,
@@ -132,6 +131,7 @@ class LocalBridge:
         self.startup_nonce = secrets.token_hex(16)
         self.require_startup_refresh = False
         self.startup_reader_verified = False
+        self.startup_document_paired = False
         self.startup_navigation_consumed = False
         self.pending = queue.Queue()
         self.responses = {}
@@ -504,7 +504,7 @@ class LocalBridge:
             return ManagedNativeDialogWatcher(
                 self.tab_title, timeout=min(120, (timeout or 105) + 5)).start()
         try:
-            if action == 'navigate' and self.require_managed_tab:
+            if action == 'navigate' and self.require_managed_tab and not (payload or {}).get('reuse_current'):
                 native_dialog_watcher = arm_dialog_watcher()
             self.pending.put({'id': ident, 'action': action, 'payload': payload or {}})
             while True:
@@ -648,7 +648,7 @@ class BridgePage:
         self.context = context
         self.url = context.bridge.tab_url
 
-    def goto(self, url, wait_until=None, timeout=50000):
+    def goto(self, url, wait_until=None, timeout=50000, *, reuse_current=False):
         self.context.bridge.validate_chapter(url)
         # The extension already opened, paired with, and transferred verified
         # image bytes from the first unfinished chapter. Do not force a second
@@ -660,14 +660,25 @@ class BridgePage:
             x, y = urlsplit(str(a or '')), urlsplit(str(b or ''))
             return ((x.scheme, x.netloc, x.path.rstrip('/'), x.query) ==
                     (y.scheme, y.netloc, y.path.rstrip('/'), y.query))
-        if not bridge.startup_navigation_consumed:
-            bridge.startup_navigation_consumed = True
-            if (bridge.startup_reader_verified and
-                    same_document(url, bridge.initial_chapter_url) and
-                    same_document(url, bridge.tab_url) and
-                    same_document(url, self.url)):
-                print('BROWSER_STARTUP_DOCUMENT_REUSED: verified initial reader; no redundant reload', flush=True)
-                return BrowserResponse(url, 200, {})
+        initial = not bridge.startup_navigation_consumed
+        bridge.startup_navigation_consumed = True
+        same_startup = (initial and same_document(url, bridge.initial_chapter_url)
+                        and same_document(url, bridge.tab_url) and same_document(url, self.url))
+        if same_startup and bridge.startup_reader_verified:
+            print('BROWSER_STARTUP_DOCUMENT_REUSED: verified initial reader; no redundant reload', flush=True)
+            return BrowserResponse(url, 200, {})
+        if ((same_startup and bridge.startup_document_paired) or
+                (reuse_current and same_document(url, self.url))):
+            # A normal acquisition may follow discovery on the same chapter.
+            # Recheck the committed managed document; never claim byte proof.
+            data = bridge.rpc('navigate', {'url': url, 'reuse_current': True}, timeout=90)
+            if (data.get('reused_current') is not True or
+                    data.get('tab_id') != bridge.tab_id or
+                    not same_document(data.get('url'), url)):
+                raise BrowserBridgeError('Current document reuse unverified; reload Comic Bridge')
+            self.url = data['url']
+            print('BROWSER_STARTUP_DOCUMENT_REUSED: paired or current chapter; no redundant reload', flush=True)
+            return BrowserResponse(self.url, int(data.get('status', 200)), {})
         data = bridge.rpc('navigate', {'url': url}, timeout=max(90, timeout / 1000 + 50))
         self.url = data.get('url', url)
         self.context.bridge.validate_chapter(self.url)
@@ -1053,6 +1064,7 @@ def source_extension_context(data_dir: Path, source_url: str, *,
                 print('BROWSER_NATIVE_CHAPTER_DOWNLOAD_MODE: READY',flush=True)
             # Ordinary navigation/access classification remains active. No
             # pretend byte proof, and no old screenshot probe is performed.
+            bridge.startup_document_paired = True
             yield ctx
             return
         # Real transfer proof BEFORE the crawler scrolls a single chapter.
@@ -1126,4 +1138,3 @@ def ensure_generated_extensions(root, adapter, port):
             if not target_file.exists() or target_file.read_bytes() != raw:
                 target_file.write_bytes(raw)
     return target
-
