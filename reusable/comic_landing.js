@@ -14,7 +14,8 @@
  let chapters=[];
  let navigationTimer=0;
  // The cover is separate metadata, never a chapter image or manifest rewrite.
- const artworkUrl='/api/comic-artwork/'+encodeURIComponent(slug);
+ // OPEN_READER_QUEUED_UX_V2
+ const artworkUrl='/api/comic-artwork/'+encodeURIComponent(slug),saveKey='artwork:'+slug;
  const artwork=$('#comic-artwork'), editor=$('#artwork-dialog'), preview=$('#artwork-preview');
  const save=$('#artwork-save'), remove=$('#artwork-remove'), file=$('#artwork-file'), status=$('#artwork-status');
  let currentCover=false, selected=null, objectUrl=null, busy=false, revision=Date.now(), selection=0;
@@ -24,7 +25,7 @@
  artwork.onerror=()=>{currentCover=false;artwork.hidden=true;remove.disabled=true};
  function clearSelection(){selection++;selected=null;file.value='';if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=null;save.disabled=true;}
  function setBusy(on){busy=on;file.disabled=on;save.disabled=on||!selected;remove.disabled=on||!currentCover;$('#artwork-cancel').disabled=on;}
- $('#edit-artwork').onclick=()=>{clearSelection();status.textContent='';setPreview(currentCover?artwork.src:null);remove.disabled=!currentCover;editor.showModal()};
+ $('#edit-artwork').onclick=()=>{if(window.ORSave?.pending(saveKey))return;clearSelection();status.textContent='';setPreview(currentCover?artwork.src:null);remove.disabled=!currentCover;editor.showModal()};
  editor.addEventListener('cancel',e=>{if(busy)e.preventDefault()});
  editor.addEventListener('close',()=>{clearSelection();setPreview(null)});
  async function encodeCover(input){
@@ -39,7 +40,8 @@
    }finally{bitmap.close()}
  }
  file.onchange=async()=>{const generation=++selection;selected=null;save.disabled=true;if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=null;setPreview(currentCover?artwork.src:null);const chosen=file.files?.[0];if(!chosen)return;status.textContent='Preparing artwork…';try{const blob=await encodeCover(chosen);if(generation!==selection||!editor.open)return;selected=blob;objectUrl=URL.createObjectURL(blob);setPreview(objectUrl);save.disabled=false;status.textContent='Ready to save.';}catch(e){if(generation===selection)status.textContent=e.message||'Could not open image.'}};
- async function changeArtwork(method){if(busy||method==='PUT'&&!selected)return;setBusy(true);status.textContent=method==='PUT'?'Saving artwork…':'Removing artwork…';try{const r=await fetch(artworkUrl,{method,credentials:'same-origin',cache:'no-store',...(method==='PUT'?{headers:{'Content-Type':'image/jpeg'},body:selected}:{})});if(!r.ok){let msg='Artwork request failed (HTTP '+r.status+')';try{msg=(await r.json()).error||msg}catch{}throw Error(msg)}revision=Date.now();currentCover=false;artwork.hidden=true;showCover();editor.close();}catch(e){status.textContent=e.message||'Artwork update failed.';}finally{setBusy(false)}}
+ async function changeArtwork(method){if(busy||ORSave.pending(saveKey)||method==='PUT'&&!selected)return;setBusy(true);try{await ORSave.enqueue({key:saveKey,label:'Artwork: '+slug,path:artworkUrl,method,...(method==='PUT'?{raw:selected}:{body:{}})});editor.close();}catch(e){status.textContent=e.message;}finally{setBusy(false)}}
+ const handled=new Set();window.ORSave?.subscribe(jobs=>{$('#edit-artwork').disabled=ORSave.pending(saveKey);for(const j of jobs)if(j.key===saveKey&&j.state==='done'&&!handled.has(j.id)){handled.add(j.id);revision=Date.now();showCover();}});
  save.onclick=()=>changeArtwork('PUT');remove.onclick=()=>{if(currentCover&&confirm('Remove this comic’s artwork?'))changeArtwork('DELETE')};
  showCover();
 

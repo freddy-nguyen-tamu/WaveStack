@@ -1,13 +1,13 @@
 """Stage the course library shell only; uploaded content is never static assets."""
 from pathlib import Path
 import hashlib, re, shutil
-FILES=('reusable/open_reader_courses.py','reusable/courses/index.html','reusable/courses/style.css','reusable/courses/app.mjs','reusable/courses/archive_zip.mjs','reusable/worker_addon/course_archive_worker.mjs','reusable/manual_direct_upload.js')
+FILES=('reusable/open_reader_courses.py','reusable/courses/index.html','reusable/courses/style.css','reusable/courses/app.mjs','reusable/courses/archive_zip.mjs','reusable/courses/course_upload.mjs','reusable/worker_addon/course_archive_worker.mjs','reusable/manual_direct_upload.js')
 def hash_inputs(root):
     root=Path(root)
     return {n:hashlib.sha256((root/n).read_bytes()).hexdigest() for n in FILES}
 def stage_assets(root,stage):
     root,stage=Path(root),Path(stage); target=stage/'courses';target.mkdir(exist_ok=True)
-    for n in ('index.html','style.css','app.mjs','archive_zip.mjs'):shutil.copy2(root/'reusable/courses'/n,target/n)
+    for n in ('index.html','style.css','app.mjs','archive_zip.mjs','course_upload.mjs'):shutil.copy2(root/'reusable/courses'/n,target/n)
     if not (stage/'manual-direct-upload.js').is_file():shutil.copy2(root/'reusable/manual_direct_upload.js',stage/'manual-direct-upload.js')
     home=stage/'index.html'; html=home.read_text(encoding='utf-8')
     styles=re.findall(r'<style\b[^>]*>(.*?)</style\s*>',html,re.I|re.S)

@@ -1243,6 +1243,7 @@ function renderCharacterList() {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "char-card" + (selectedCharacter?.id === c.id ? " active" : "");
+    card.disabled=!!window.ORSave?.pending("fable:"+c.id);
     card.onclick = () => selectCharacter(c.id);
 
     const status = document.createElement("span");
@@ -1382,7 +1383,9 @@ async function loadHistory() {
   }
 }
 
+// OPEN_READER_QUEUED_UX_V2
 async function saveCharacter() {
+  if(selectedCharacter&&window.ORSave?.pending("fable:"+selectedCharacter.id))return;
   if(photoBusy){alert("Wait for the selected photo to finish preparing.");return;}
   const voiceSelect = document.getElementById("voice");
   const voiceOption = voiceSelect.options[voiceSelect.selectedIndex];
@@ -1406,25 +1409,10 @@ async function saveCharacter() {
     voice_id: voiceId,
   };
 
-  const method = selectedCharacter ? "PUT" : "POST";
-  const url = selectedCharacter ? `/api/fable/characters/${selectedCharacter.id}` : "/api/fable/characters";
-  const res = await fetch(url, {
-    method,
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(body)
-  });
-
-  const data = await res.json();
-  if (!res.ok) {
-    alert(data.error || "Save failed.");
-    return;
-  }
-
-  selectedCharacter = data;
-  await loadCharacters();
-  await selectCharacter(data.id);
-  closeEditor();
+  const id=selectedCharacter?.id||"queued-"+crypto.randomUUID(), method=selectedCharacter?"PUT":"POST";
+  try {await ORSave.enqueue({key:"fable:"+id,label:"Character: "+body.name,path:method==="PUT"?"/api/fable/characters/"+id:"/api/fable/characters",method,body:{...body,client_id:id}});closeEditor();renderCharacterList();}catch(e){alert(e.message);}
 }
+const fableSeen=new Set();window.ORSave?.subscribe(jobs=>{let refresh=false;for(const j of jobs)if(j.key.startsWith("fable:")&&j.state==="done"&&!fableSeen.has(j.id)){fableSeen.add(j.id);refresh=true;}if(refresh)void loadCharacters();else if(document.getElementById("characterList"))renderCharacterList();});
 
 async function resetMemory() {
   if (!selectedCharacter) {
@@ -1432,8 +1420,7 @@ async function resetMemory() {
     return;
   }
   if (!confirm("Reset active prompt memory? Full visible history will remain.")) return;
-  await fetch(`/api/fable/characters/${selectedCharacter.id}/memory`, {method: "DELETE"});
-  await loadHistory();
+  try{await ORSave.enqueue({key:"fable:"+selectedCharacter.id,label:"Reset memory: "+selectedCharacter.name,path:`/api/fable/characters/${selectedCharacter.id}/memory`,method:"DELETE"});}catch(e){alert(e.message);}
 }
 
 async function deleteCharacter() {
@@ -1443,7 +1430,7 @@ async function deleteCharacter() {
   }
   if (!confirm(`Delete ${selectedCharacter.name}, including memory and history?`)) return;
   stopVoicePlayback();
-  await fetch(`/api/fable/characters/${selectedCharacter.id}`, {method: "DELETE"});
+  try{await ORSave.enqueue({key:"fable:"+selectedCharacter.id,label:"Delete character: "+selectedCharacter.name,path:`/api/fable/characters/${selectedCharacter.id}`,method:"DELETE"});}catch(e){alert(e.message);return;}
   selectedCharacter = null;
   closeEditor();
   document.getElementById("chatTitle").textContent = "No character selected";
@@ -1677,6 +1664,7 @@ function stripAction(text) {
 }
 
 async function sendMessage() {
+  if(selectedCharacter&&window.ORSave?.pending("fable:"+selectedCharacter.id)){alert("This character has a pending save.");return;}
   if (!selectedCharacter) {
     alert("Create or select a character first.");
     return;

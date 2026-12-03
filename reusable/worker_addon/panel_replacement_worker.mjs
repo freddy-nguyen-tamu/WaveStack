@@ -1,5 +1,7 @@
+import { providerFetch } from './provider_retry.mjs';
 import {logicalAsset,lookupChapter,streamedManifest} from './deployment_partitions.mjs';
 import { fableRoute } from './fable_worker.mjs';
+import { tierListRoute } from './tierlist_worker.mjs';
 import { courseArchiveRoute } from './course_archive_worker.mjs';
 import { tributeRoute } from './tribute_worker.mjs';
 import { manualRoute } from './manual_import_worker.mjs';
@@ -289,7 +291,7 @@ async function mintGithubToken(env, scope={}) {
   const r=await fetch(`https://api.github.com/app/installations/${env.GITHUB_APP_INSTALLATION_ID}/access_tokens`,{
     method:'POST',headers:{Accept:'application/vnd.github+json', Authorization:'Bearer '+jwt,
       'X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-streaming'},
-    body:JSON.stringify(scope)
+    body:JSON.stringify(scope),signal:AbortSignal.timeout(20000)
   });
   if(!r.ok){const e=new Error('GitHub App installation rejected credential: '+r.status);e.githubFailure=await githubFailure(r);throw e;}
   const data=await r.json();
@@ -358,7 +360,7 @@ async function gh(env, method, repo, path, {accept='application/vnd.github+json'
   if(!path.split('/').every(p=>/^[A-Za-z0-9_.-]+$/.test(p) && p!=='.' && p!=='..'))throw new Error('Unsafe archive path');
   const url=`https://api.github.com/repos/${env.GITHUB_OWNER}/${repo}/contents/`+
     path.split('/').map(encodeURIComponent).join('/')+(ref?'?ref='+encodeURIComponent(ref):'');
-  const request=async()=>fetch(url,{method,...(method==='GET'&&/^import-[a-f0-9]{32}-vol-[0-9]{3}$/.test(repo)?{signal:AbortSignal.timeout(30000)}:{}),headers:{'Authorization':'Bearer '+(readToken||await githubToken(env)),'Accept':accept,
+  const request=async()=>providerFetch(url,{method,headers:{'Authorization':'Bearer '+(readToken||await githubToken(env)),'Accept':accept,
     'X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-streaming',
     ...(data?{'Content-Type':'application/json'}:{})},
     ...(data?{body:JSON.stringify(data)}:{})});
@@ -788,7 +790,30 @@ export default {
     }
     // All public routes, including static assets and image streams, require the
     // same site session. Credentials never enter any public file or JS bundle.
+    // OPEN_READER_SAVE_WORKER_BOOTSTRAP_V2
+    // Service worker registration/update can fetch its module graph without
+    // the site's session cookie. Only these immutable, trusted code files
+    // are public. No HTML, user data, token endpoint or save API is exempt.
+    if((req.method==='GET'||req.method==='HEAD')&&[
+      '/open-reader-save-worker.js', '/tiers/pack_upload.mjs',
+      '/courses/course_upload.mjs', '/courses/archive_zip.mjs',
+      '/manual-direct-upload.js'
+    ].includes(path)){
+      const code=await env.ASSETS.fetch(new Request(new URL(path,u.origin),{method:req.method}));
+      if(!code.ok)return code;
+      if(!/(?:javascript|ecmascript)/i.test(code.headers.get('Content-Type')||''))
+        return new Response('Save worker module missing or wrong MIME type',{status:404,headers:{'Cache-Control':'no-store'}});
+      const headers=new Headers(code.headers);
+      headers.set('Content-Type','application/javascript; charset=utf-8');
+      headers.set('Cache-Control','no-cache');
+      headers.set('X-Content-Type-Options','nosniff');
+      headers.delete('Set-Cookie');
+      if(path==='/open-reader-save-worker.js')headers.set('Service-Worker-Allowed','/');
+      return new Response(req.method==='HEAD'?null:code.body,{status:code.status,headers});
+    }
     if(!await validSession(req,env))return unauthenticated(req);
+    const tiers=await tierListRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
+    if(tiers)return renewIfNeeded(req,env,tiers);
     const courseArchive=await courseArchiveRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
     if(courseArchive)return renewIfNeeded(req,env,courseArchive);
     // Tribute uses the same authenticated session; its repository is separate.

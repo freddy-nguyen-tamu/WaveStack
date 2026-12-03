@@ -1,3 +1,4 @@
+import {providerFetch,retryAfter} from './provider_retry.mjs';
 // Authenticated website archives. GitHub private repository is the only persistent store.
 const REPO='open-reader-courses', SCHEMA='open-reader-courses-v1', PACK=12*1024*1024;
 const ID=/^[a-f0-9]{64}$/, GIT=/^[a-f0-9]{40}$/;
@@ -27,12 +28,12 @@ async function remote(env,deps,force=false){
  if(force||session?.key!==key||session.expires<Date.now()+120000){const t=await deps.mintGithubToken(env,{repositories:[REPO],permissions:{contents:'write'}});if(t.permissions?.contents!=='write'||t.repositories?.length!==1||t.repositories[0].name!==REPO||Object.entries(t.permissions).some(([k,v])=>!['contents','metadata'].includes(k)&&v!=='none')||!Number.isFinite(Date.parse(t.expires_at)))fail('GitHub App needs Contents read/write for the private courses repository',503);session={key,token:t.token,expires:Date.parse(t.expires_at),id:t.repositories[0].id};}
  const credential=session,base=`https://api.github.com/repos/${owner}/${REPO}`;
  async function request(method,path,body,raw=false,optional=false){
-  const r=await fetch(base+path,{method,headers:{Authorization:'Bearer '+credential.token,Accept:raw?'application/vnd.github.raw+json':'application/vnd.github+json','User-Agent':'open-reader-courses','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+  const r=await providerFetch(base+path,{method,headers:{Authorization:'Bearer '+credential.token,Accept:raw?'application/vnd.github.raw+json':'application/vnd.github+json','User-Agent':'open-reader-courses','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
   if(r.ok)return raw?r:r.json();if(optional&&r.status===404)return null;
-  if(r.status===401)session=null;
-  if(r.status===429||r.status===403&&(r.headers.has('Retry-After')||r.headers.get('X-RateLimit-Remaining')==='0'))throw new Fault('GitHub rate limited',429,{'Retry-After':r.headers.get('Retry-After')||'60'});
+  if([401,403,404].includes(r.status)&&!optional)session=null;
+  if(r.status===429||r.status===403&&(r.headers.has('Retry-After')||r.headers.get('X-RateLimit-Remaining')==='0'))throw new Fault('GitHub rate limited',429,{'Retry-After':String(retryAfter(r))});
   if([409,422].includes(r.status))fail('GitHub changed during publication; retry upload to resume',409);
-  fail('GitHub courses storage HTTP '+r.status,503);
+  fail('GitHub Courses '+method+' '+path.split('?')[0]+' HTTP '+r.status+(r.status===404?' — check repository access, branch and published pack':''),503);
  }
  const info=await request('GET','');if(info.private!==true||info.archived||info.name!==REPO||info.id!==credential.id||info.owner?.login?.toLowerCase()!==owner.toLowerCase()||!info.default_branch)fail('Refusing non-private or unexpected course repository',503);
  const branch=info.default_branch,ref='?ref='+encodeURIComponent(branch);
@@ -77,7 +78,7 @@ export async function courseArchiveRoute(req,env,deps){
   if(path==='/api/course-archives/publish'&&req.method==='POST'){
    const raw=await deps.boundedBody(req,MAX_META);if(!raw)fail('Manifest exceeds metadata budget',413);const m=manifest(parse(raw)),digest=await hash(raw);
    const current=await readIndex(store),existing=current.index.sites.find(s=>s.id===m.id);if(existing){if(existing.digest!==digest)fail('Archive identity already exists with different contents',409);return json(existing);}
-   if(m.parts.length){const inv=await store.meta(`sites/${m.id}/packs`);if(!Array.isArray(inv))fail('Missing archive packs',409);const map=new Map(inv.map(x=>[x.name,x]));for(const p of m.parts){const item=map.get(p.sha+'.bin');if(item?.type!=='file'||item.sha!==p.git||item.size!==p.size)fail('GitHub pack verification failed; retry upload',409);}}
+   if(m.parts.length){const inv=await store.meta(`sites/${m.id}/packs`,true);if(!Array.isArray(inv))fail('Missing archive packs',409);const map=new Map(inv.map(x=>[x.name,x]));for(const p of m.parts){const item=map.get(p.sha+'.bin');if(item?.type!=='file'||item.sha!==p.git||item.size!==p.size)fail('GitHub pack verification failed; retry upload',409);}}
    const previous=await store.meta(manifestPath(m.id),true);if(previous){if(await hash(unpack(previous))!==digest)fail('Stored manifest differs; upload as a new archive',409);}else await store.put(manifestPath(m.id),raw);
    const row={id:m.id,title:m.title,entry:m.entry,digest};current.index.sites.push(row);const encoded=te.encode(JSON.stringify(current.index));if(encoded.length>MAX_META)fail('Course catalog metadata limit reached',413);await store.put('index.json',encoded,current.sha);return json(row,201);
   }

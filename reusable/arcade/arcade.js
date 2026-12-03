@@ -154,7 +154,7 @@ async function checkpoint(force=false){
  if(!ready||!capture||blocked){if(force)status(blocked?'Cloud save blocked; resolve the previous error or conflict.':'Game is not ready to save yet.',true);return false;}
  if(running){await running;return force?checkpoint(true):false;}
  running=(async()=>{try{
-  if(force)status('Capturing game progress…');const captureStart=performance.now();const raw=await capture();lastCaptureMs=performance.now()-captureStart;if(!raw||!raw.byteLength){if(force)status(active.engine==='ruffle'?'No native Flash save detected yet. Finish a level or use the in-game save, then retry; Ruffle cannot snapshot arbitrary gameplay.':'Emulator returned no checkpoint; previous save preserved.',true);return false;}
+  if(force)status('Capturing game progress…');const captureStart=performance.now();const raw=await capture();lastCaptureMs=performance.now()-captureStart;console.info("ARCADE_SAVE_TIMING",{game:active.id,captureMs:lastCaptureMs,automatic:!force});if(!raw||!raw.byteLength){if(force)status(active.engine==='ruffle'?'No native Flash save detected yet. Finish a level or use the in-game save, then retry; Ruffle cannot snapshot arbitrary gameplay.':'Emulator returned no checkpoint; previous save preserved.',true);return false;}
   checkpointKind=active.engine==='ruffle'?'Flash native progress':isCard(raw)?'PlayStation memory card (in-game progress only)':'Full emulator state';
   const bytes=new Uint8Array(raw);if(bytes.length>MAX)throw Error('Checkpoint exceeds 16 MiB');const hash=await digest(bytes);
   if(hash===lastHash){if(force)status(checkpointKind+' already synced.');return true;}
@@ -181,7 +181,7 @@ function gpuProbe(){
  }catch(e){return {available:false,renderer:'WebGL probe failed: '+e.message};}
  finally{try{gl?.getExtension('WEBGL_lose_context')?.loseContext();}catch{}}
 }
-let lastCaptureMs=null, autosaveMs=30000;
+let lastCaptureMs=null, autosaveMs=120000;
 function configurePerformance(game){
  const psx=game.engine==='psx',flash=game.engine==='ruffle';
  if(!psx&&!flash)return;
@@ -193,15 +193,16 @@ function configurePerformance(game){
  for(const [value,label] of psx?[['auto','Local threaded (automatic)'],['compat','Compatibility (single-thread)']]:[['auto','Automatic GPU renderer'],['wgpu-webgl','WGPU / WebGL'],['webgl','Direct WebGL'],['webgpu','WebGPU (experimental)'],['canvas','Canvas (compatibility)']]){
   const option=document.createElement('option');option.value=value;option.textContent=label;selector.append(option);
  }
+ $('audio-frameskip-label').hidden=!psx;$('audio-frameskip').checked=performanceParams.get('frameskip')==='auto';
  selector.value=psx?(performanceParams.get('performance')==='compat'?'compat':'auto'):currentRenderer();
  $('apply-runtime').onclick=async()=>{
-  const value=selector.value;const url=new URL(location.href);url.searchParams.set(psx?'performance':'renderer',value);
+  const value=selector.value;const url=new URL(location.href);url.searchParams.set(psx?'performance':'renderer',value);if(psx)url.searchParams.set('frameskip',$('audio-frameskip').checked?'auto':'off');
   if(url.href===location.href)return;
   if(ready&&!blocked){if(!await checkpoint(true)&&!confirm('Cloud save not confirmed. Restart the emulator anyway? Recent progress may be lost.'))return;}
   else if(!confirm('Restart the emulator with the selected mode?'))return;
   location.assign(url.href);
  };
- const interval=$('autosave-interval');interval.onchange=()=>{autosaveMs=Number(interval.value);if(![0,30000,120000].includes(autosaveMs))autosaveMs=30000;clearInterval(timer);if(ready&&autosaveMs)timer=setInterval(()=>void checkpoint(),autosaveMs);};
+ const interval=$('autosave-interval');interval.onchange=()=>{autosaveMs=Number(interval.value);if(![0,30000,120000].includes(autosaveMs))autosaveMs=120000;clearInterval(timer);if(ready&&autosaveMs)timer=setInterval(()=>void checkpoint(),autosaveMs);};
  $('measure').onclick=()=>{
   const button=$('measure');button.disabled=true;let start=performance.now(),prev=start,frames=0,slow=0,longest=0;
   const tick=now=>{const dt=now-prev;prev=now;frames++;if(dt>50)slow++;longest=Math.max(longest,dt);if(now-start<5000&&!document.hidden){requestAnimationFrame(tick);return;}
@@ -210,23 +211,8 @@ function configurePerformance(game){
  };
 }
 
-// OPEN_READER_SILENT_ARCADE_V1
-let arcadeAudioGuard=false;
-function installSilentArcade(){
- if(arcadeAudioGuard)return;arcadeAudioGuard=true;
- const sinks=new WeakMap(), proto=window.AudioNode?.prototype;
- if(proto){const connect=proto.connect,disconnect=proto.disconnect;
-  function sink(ctx){let gain=sinks.get(ctx);if(!gain){gain=ctx.createGain();gain.gain.value=0;connect.call(gain,ctx.destination);sinks.set(ctx,gain);if(typeof ctx.setSinkId==='function')try{Promise.resolve(ctx.setSinkId({type:'none'})).catch(()=>{});}catch{}}return gain;}
-  proto.connect=function(destination,...args){if(destination===this.context?.destination){connect.call(this,sink(this.context),...args);return destination;}return connect.call(this,destination,...args);};
-  proto.disconnect=function(...args){if(args.length&&args[0]===this.context?.destination&&sinks.has(this.context))args[0]=sinks.get(this.context);return disconnect.apply(this,args);};
- }
- const media=window.HTMLMediaElement?.prototype;if(media){const play=media.play;media.play=function(...args){this.muted=true;this.volume=0;return play.apply(this,args);};}
- document.addEventListener('volumechange',e=>{if(e.target instanceof HTMLMediaElement){if(!e.target.muted)e.target.muted=true;if(e.target.volume!==0)e.target.volume=0;}},true);
-}
-function muteRuffle(player){if(!arcadeAudioGuard)return;try{player.volume=0;}catch{}try{const api=player.ruffle?.();if(api)api.volume=0;}catch{}}
-function muteEJS(){if(!arcadeAudioGuard)return;try{window.EJS_emulator?.setVolume?.(0);}catch{}}
-
-async function start(game){active=game;if(['bloody-roar-2','chaos-faction-2'].includes(game.id))installSilentArcade();$('player').hidden=false;$('title').textContent=game.title;$('save').disabled=true;$('exit').disabled=true;localKey=profile+'/'+game.id+'/'+game.version;
+// OPEN_READER_QUEUED_UX_V2: normal emulator audio restored.
+async function start(game){active=game;$('player').hidden=false;$('title').textContent=game.title;$('save').disabled=true;$('exit').disabled=true;localKey=profile+'/'+game.id+'/'+game.version;
  configurePerformance(game);status('Checking cloud checkpoint before starting…');const cloud=await cloudRead();etag=cloud.etag;lastHash=cloud.bytes?await digest(cloud.bytes):'';
  try{draft=await local('get');}catch{draft=null;}
  let initial=cloud.bytes;fullCheckpoint=game.engine==='psx'&&!!cloud.bytes&&!isCard(cloud.bytes);
@@ -235,11 +221,11 @@ async function start(game){active=game;if(['bloody-roar-2','chaos-faction-2'].in
  function begin(){ready=true;$('save').disabled=false;$('exit').disabled=false;status((initial?'Saved checkpoint supplied to emulator. ':'Game started. ')+(autosaveMs?'Cloud autosave enabled.':'Periodic autosave off; use Save now or Save & return.'));if(autosaveMs)timer=setInterval(()=>void checkpoint(),autosaveMs);if(initial&&draft?.pending&&draft.hash!==lastHash)void checkpoint();}
  if(game.engine==='ruffle'){
   capture=flashStorage(romPath(game.files[0]),initial);
-  const renderer=currentRenderer();const renderConfig=renderer==='auto'?{}:{preferredRenderer:renderer};window.RufflePlayer={config:{autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...(arcadeAudioGuard?{unmuteOverlay:'hidden',volume:0}:{}),...renderConfig}};await script('/arcade/ruffle/ruffle.js');const player=window.RufflePlayer.newest().createPlayer();muteRuffle(player);$('game').append(player);await player.ruffle().load({url:romPath(game.files[0]),autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...(arcadeAudioGuard?{unmuteOverlay:'hidden',volume:0}:{}),...renderConfig});muteRuffle(player);begin();status(initial?'Flash native save restored.':'Flash loaded. Progress syncs after the game writes its native save (if autosave enabled).');if(capture()&&autosaveMs)void checkpoint();
+  const renderer=currentRenderer();const renderConfig=renderer==='auto'?{}:{preferredRenderer:renderer};window.RufflePlayer={config:{autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig}};await script('/arcade/ruffle/ruffle.js');const player=window.RufflePlayer.newest().createPlayer();$('game').append(player);await player.ruffle().load({url:romPath(game.files[0]),autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig});begin();status(initial?'Flash native save restored.':'Flash loaded. Progress syncs after the game writes its native save (if autosave enabled).');if(capture()&&autosaveMs)void checkpoint();
  }else{
   const psx=game.engine==='psx';const gameUrl=psx?await loadDisc(game):romPath(game.files[0]);
   const bios=psx&&game.bios?game.files.find(f=>f.name===game.bios):null;
-  const base='https://cdn.emulatorjs.org/4.2.3/data/';Object.assign(window,{EJS_player:'#game',EJS_core:psx?'pcsx_rearmed':'mame2003_plus',EJS_gameUrl:gameUrl,...(psx?{EJS_gameName:gameUrl.name,EJS_disableCue:true,EJS_defaultOptions:{retroarch_core:'pcsx_rearmed'},...(bios?{EJS_biosUrl:romPath(bios)}:{})}:{}),EJS_pathtodata:base,EJS_gameID:parseInt((await digest(new TextEncoder().encode(localKey))).slice(0,8),16),EJS_startOnLoaded:true,...(arcadeAudioGuard?{EJS_volume:0}:{}),EJS_threads:psx&&threadedPSX(),EJS_disableDatabases:true,EJS_onGameStart:async()=>{try{muteEJS();const emulator=window.EJS_emulator;const gm=emulator?.gameManager;if(psx&&emulator?.getCore?.()!=='pcsx_rearmed')throw Error('Unexpected PlayStation core; cloud saves disabled to protect compatibility');if(!gm||typeof gm.getState!=='function'||typeof gm.loadState!=='function')throw Error('Save-state API unavailable');if(!psx&&gm.functions?.supportsStates&&!gm.functions.supportsStates())throw Error('This core does not support save states for this ROM');if(initial){if(psx)await restorePSX(gm,initial);else await gm.loadState(initial);status(isCard(initial)?'Memory card restored; use the in-game load menu.':'Checkpoint passed to emulator; verify that the fight resumed.');}if(psx&&initial&&!isCard(initial))fullCheckpoint=true;capture=psx?()=>capturePSX(gm,()=>fullCheckpoint):async()=>{const x=asBytes(await gm.getState());if(!x?.length)throw Error('Core returned empty state');return x;};if(initial&&!isCard(initial)){const b=document.createElement('button');b.textContent='Confirm resumed game & enable autosave';b.onclick=()=>{b.remove();begin();};$('player').querySelector('.actions').append(b);status('Cloud checkpoint loaded into emulator. Confirm that the game resumed before enabling autosave.');}else{begin();if(isCard(initial))status('Cloud memory card restored. Load in-game progress; autosave enabled.');}}catch(e){blocked=true;status('Game save unavailable: '+e.message,true);}}});
+  const base='https://cdn.emulatorjs.org/4.2.3/data/';Object.assign(window,{EJS_player:'#game',EJS_core:psx?'pcsx_rearmed':'mame2003_plus',EJS_gameUrl:gameUrl,...(psx?{EJS_gameName:gameUrl.name,EJS_disableCue:true,EJS_defaultOptions:{retroarch_core:'pcsx_rearmed',...(performanceParams.get('frameskip')==='auto'?{pcsx_rearmed_frameskip_type:'auto'}:{})},...(bios?{EJS_biosUrl:romPath(bios)}:{})}:{}),EJS_pathtodata:base,EJS_gameID:parseInt((await digest(new TextEncoder().encode(localKey))).slice(0,8),16),EJS_startOnLoaded:true,EJS_volume:1,EJS_threads:psx&&threadedPSX(),EJS_disableDatabases:true,EJS_onGameStart:async()=>{try{const emulator=window.EJS_emulator;const gm=emulator?.gameManager;if(psx&&emulator?.getCore?.()!=='pcsx_rearmed')throw Error('Unexpected PlayStation core; cloud saves disabled to protect compatibility');if(!gm||typeof gm.getState!=='function'||typeof gm.loadState!=='function')throw Error('Save-state API unavailable');if(!psx&&gm.functions?.supportsStates&&!gm.functions.supportsStates())throw Error('This core does not support save states for this ROM');if(initial){if(psx)await restorePSX(gm,initial);else await gm.loadState(initial);status(isCard(initial)?'Memory card restored; use the in-game load menu.':'Checkpoint passed to emulator; verify that the fight resumed.');}if(psx&&initial&&!isCard(initial))fullCheckpoint=true;capture=psx?()=>capturePSX(gm,()=>fullCheckpoint):async()=>{const x=asBytes(await gm.getState());if(!x?.length)throw Error('Core returned empty state');return x;};if(initial&&!isCard(initial)){const b=document.createElement('button');b.textContent='Confirm resumed game & enable autosave';b.onclick=()=>{b.remove();begin();};$('player').querySelector('.actions').append(b);status('Cloud checkpoint loaded into emulator. Confirm that the game resumed before enabling autosave.');}else{begin();if(isCard(initial))status('Cloud memory card restored. Load in-game progress; autosave enabled.');}}catch(e){blocked=true;status('Game save unavailable: '+e.message,true);}}});
   // MAME ZIP keeps its basename; PSX File keeps the original CHD extension.
   await script(base+'loader.js');setTimeout(()=>{if(!ready&&!blocked)status('Emulator did not report game start. Verify the ROM/core combination in browser console.',true);},90000);
  }
