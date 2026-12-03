@@ -1,7 +1,7 @@
 """Stage the tier list library shell only; uploaded images is never static assets."""
 from pathlib import Path
 import hashlib, re, shutil
-FILES=('reusable/open_reader_tierlists.py','reusable/install_tier_ux.py','reusable/tiers/index.html','reusable/tiers/style.css','reusable/tiers/app.mjs','reusable/worker_addon/tierlist_worker.mjs','reusable/manual_direct_upload.js','reusable/tiers/pack_upload.mjs','reusable/save_queue/client.js','reusable/save_queue/worker.js','reusable/worker_addon/provider_retry.mjs')
+FILES=('reusable/open_reader_route_loading.py','reusable/route_loading.js','reusable/route_loading.css','reusable/open_reader_tierlists.py','reusable/install_tier_ux.py','reusable/tiers/index.html','reusable/tiers/style.css','reusable/tiers/app.mjs','reusable/worker_addon/tierlist_worker.mjs','reusable/manual_direct_upload.js','reusable/tiers/pack_upload.mjs','reusable/save_queue/client.js','reusable/save_queue/worker.js','reusable/worker_addon/provider_retry.mjs')
 def hash_inputs(root):
     root=Path(root)
     return {n:hashlib.sha256((root/n).read_bytes()).hexdigest() for n in FILES}
@@ -45,6 +45,8 @@ def stage_save_queue(root,stage):
         else:continue
         path.write_text(html,encoding='utf-8')
     stage_parent_navigation(stage)
+    from .open_reader_route_loading import stage_assets as stage_route_loading
+    stage_route_loading(root,stage)
 
 # Native application shells only; never rewrite uploaded HTML or third-party games.
 def stage_parent_navigation(stage):

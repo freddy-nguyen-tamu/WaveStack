@@ -1,0 +1,6 @@
+/* Intentionally independent of homepage grids, focus mode, and sticky toolbars. */
+html.or-route-loading::before{content:"";position:fixed;inset:0;display:block;background:#fff;z-index:2147483646;pointer-events:auto;cursor:progress}
+html.or-route-loading::after{content:"";position:fixed;display:block;left:50%;top:50%;width:44px;height:44px;margin:-22px 0 0 -22px;box-sizing:border-box;border:4px solid #e0e4e8;border-top-color:#ff9900;border-right-color:#ff9900;border-radius:50%;z-index:2147483647;pointer-events:none;animation:or-route-spinner .78s linear infinite}
+#or-route-loading-status{position:fixed!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip-path:inset(50%)!important;white-space:nowrap!important;pointer-events:none!important}
+@keyframes or-route-spinner{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){html.or-route-loading::after{animation-duration:2s}}

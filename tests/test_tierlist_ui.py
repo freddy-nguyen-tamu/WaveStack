@@ -65,7 +65,7 @@ class TierListUI(unittest.TestCase):
                 page.locator('#search').fill('');page.locator('#new').click()
                 self.assertTrue(page.locator('#editor').is_visible());self.assertEqual(page.locator('.tl-row').count(),6)
                 page.locator('#addrow').click();self.assertEqual(page.locator('.tl-row').count(),7)
-                self.assertTrue(page.locator('#pin').is_visible());page.locator('#settings summary').click();self.assertEqual(page.locator('#tools').evaluate('el=>getComputedStyle(el).position'),'sticky')
+                self.assertTrue(page.locator('#pin').is_visible());self.assertEqual(page.locator('#pin').get_attribute('aria-pressed'),'false');self.assertEqual(page.locator('#tools').evaluate('el=>getComputedStyle(el).position'),'static');page.locator('#pin').click();page.locator('#settings summary').click();self.assertEqual(page.locator('#tools').evaluate('el=>getComputedStyle(el).position'),'sticky')
                 page.locator('#settings summary').click();
                 # Real pointer events: live visual gap but no premature data mutation.
                 page.evaluate('''() => {for(const id of ['a','b','c','d','e','f'])board.images[id]={local:'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2280%22 height=%2280%22%3E%3Crect width=%2280%22 height=%2280%22 fill=%22red%22/%3E%3C/svg%3E',name:id,notes:'',fit:'inherit',x:50,y:50,rotation:0,zoom:1};board.rows[0].items=['a','b'];board.rows[1].items=['c','d'];board.bank=['e','f'];render();}''')
