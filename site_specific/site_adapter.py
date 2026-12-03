@@ -1,6 +1,4 @@
-"""Authorized Blogger long-volume queue: catalog and cover mappings captured from user HTML.
-Each source post is a separate comic with one complete ordered chapter.
-"""
+"""Four Toonz manhwa, independent resumable jobs and native reader slots."""
 from __future__ import annotations
 # === PERMANENT ADAPTER CONTRACT: KEEP THIS COMMENT IN EVERY FUTURE ADAPTER ===
 # When adapting a new website, change only site_specific/site_adapter.py.
@@ -88,449 +86,486 @@ from __future__ import annotations
 # native/legacy downloads and optional eager capture of known hosts. Do not use
 # all-sites grants, broaden source navigation, disable CORS or fetch unknown URLs.
 # === END PERMANENT ADAPTER CONTRACT ===
-import base64
-import hashlib
-import io
+import contextlib
 import json
 import os
 import re
+import sqlite3
 import sys
-import tempfile
 import time
+from decimal import Decimal
 from pathlib import Path
-from urllib.parse import urlsplit, urljoin
+from urllib.parse import quote, urljoin, urlsplit
 from bs4 import BeautifulSoup
 
-# Captured catalog: Pasted text(20261130-085954).txt.
-# Source spelling and volume numbers are retained (even when URL slugs disagree).
-_CATALOG = {2: ('Bí mật hành tinh màu tím (2)',
-     'https://truyentranhonlinekt.blogspot.com/2016/01/doremon-tap-2bi-mat-hanh-tinh-mau-tim.html',
-     'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEiX4A2ns6RY5dEfJuoybrxkOPvHePMPv_6_zdPnsgk1eiDWMiTh_G_8pdyRVRgJ04PXp_y1EBMPzUpcaUzM1JVvlKuWp1OOFzyf7sCWzMZPwJUYsLHmuC6hILjTW2erlk2zr82b62B8EFo/s640/Doremon+truyen+dai+Tap+2.jpg'),
- 3: ('Pho tượng thần khổng lồ (3)',
-     'https://truyentranhonlinekt.blogspot.com/2016/01/doremon-tap-3pho-tuong-than-khong-lo.html',
-     'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEiLRyzNLaq05dTIrk0sICA0-xRBp55mAMbaXz7ETNzo7UJ-2FAgQdi1FMxC8RNC4qYUzxN9okUFTHxa1n3Txok_6S6rthq4J2x9jgXIBvdnfbLLdAuci1FRsvWs2fs7skOGmxcFqJSNPcM/s640/20120501044103%2521Pho_t%25C6%25B0%25E1%25BB%25A3ng_th%25E1%25BA%25A7n_kh%25E1%25BB%2595ng_l%25E1%25BB%2593_%2528tt%2529.jpg'),
- 4: ('Lâu đài dưới đáy biển (4)',
-     'https://truyentranhonlinekt.blogspot.com/2016/06/doremon-tap-4lau-ai-duoi-ay-bien.html',
-     'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEiKss8Dzp4VJcZjwHy-fkOt9kkLFOQ_45dg5fxY6_eGAxnEYtOagbIPDR1qUp2IFc_WWd3rP3k4N9xerz9RvK8IKLF3YwFnulR9CSP3G3XJQGzhLn8o6rLlYTZcxgxKIV2ok1t9o-YoN3U/s640/lau-dai-duoi-day-bien.jpg'),
- 5: ('Nôbita lạc vào xứ quỷ (5)',
-     'https://truyentranhonlinekt.blogspot.com/2018/01/doremon-tap-5nobita-lac-vao-xu-quy.html',
-     'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEjdR0sNnj8pGsEr_idUudC7Bw57pFlJ2xu8qik9slYTcleI1v5k4iti2Q2FhjngiC6h-rLCKp9-MO29YmNp8VYobCpWRfgJ62GsXL5j8mYhDLCVh6gehyeKaexKETvZzUHaOOXI6HyxwDA/s640/Doremon+truyen+dai+Tap+5+.jpg'),
- 6: ('Tên độc tài vũ trụ (6)',
-     'https://truyentranhonlinekt.blogspot.com/2016/06/doremon-tap-6ten-oc-tai-vu-tru.html',
-     'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgcFrgwwdw4YRAtF1gKGKTayzcKrX3oTHLmmRHIwde-fmmmu3lXwvPThCTkr9u9KeGfLoMvgmtUpE92uLv4CHyGp8SpI5fwcafZ2chbLLAp599UYoqZS3CQhpU__nZ5GMUPVGkNeWxtmNQ/s640/6_7.jpg'),
- 7: ('Cuộc xâm lăng của binh đoàn rôbôt (7)',
-     'https://truyentranhonlinekt.blogspot.com/2016/06/doremon-tap-7cuoc-xam-lang-cua-binh-oan.html',
-     'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEiJxcMU-mZ6Hs040_VwPNJqLrWykdrvM3OoFFcwHafJvRNUeo3kRoTPx5NIAwDz0W8k1nX3hcoWFRTsL7C0G0TCp0rTsG5gkWmG08CZ4unH3U6DMNkR40gl0xXp1oVVTUoqZJmVLZRH8nw/s640/Vol07_001.jpg'),
- 8: ('Cuộc phiêu lưu vào lòng đất (8)',
-     'https://truyentranhonlinekt.blogspot.com/2018/01/truyen-dai-doremon-tap-8cuoc-phieu-luu.html',
-     'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhu5j61HwLMCYB8aIOzldMTU8dVkNhgnufb5UAZe7aznyjE13AejKVrQrRpGIEjn5aoPq5_VCaLVBMUG8qNKcJ9uL70qP0QPIrvR421CCU-Rp2y0aZi7e3K7dTNqnlQDHYhd6BZQwgEeX8/s640/taptam+001.jpg'),
- 9: ('chiến thắng quỷ kamat (9)',
-     'https://truyentranhonlinekt.blogspot.com/2016/06/1hgczmgpz1baclcbgass16001019.html',
-     'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhUKhZo3g9TYnJQApQYfZklLICOU4EaZ2_yWExK5zz9H7Hdo6yLALvYtlwWHqS9yHJfCA0zrY8-LbZPDtf6sjOGYuJ9u_HNA7UNtIbF_pdu_1aAOJTaUbUj36KdoIfkWiOONqc8Sh4j-mw/s640/bia.jpg'),
- 10: ('ngôi sao cảm (10)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-10ngoi-sao-cam.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgeCQcbCLg9glOjt4vpKwIv6RlrMviy5xYBEc5crHHES_5ZPiVyigJV1Kft-mBY1-kWFMKwZobfGX7rLwZCNC2G2CiR3p_5IpVm91SLOGDpFj9SeqOGNNwhAmVRzPQ_DTxf4nBhoaUo0gQ/s640/t%25E1%25BA%25A3i+xu%25E1%25BB%2591ng.jpg'),
- 11: ('Nôbita đến xứ batư (11)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-11nobita-en-xu.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEib-ueKC-8IFz5kXvxTAWpmHPGBA2lDjFTY5xRU4mxY6azelDVp5sGOuyU_2ZxTz4XyFcLcNa72A1XGAzex6rMK4MohpV1xs1tRP4nFRXmARlhNLdsVevgR3kkzqqgqm7dmenxTlJHg404/s640/001.jpg'),
- 12: ('vương quốc trên mây (12)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-oremon-tap-12vuong-quoc-tren.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgtkP6UjcUsry4Pt3AZ0LrChSqRxTH2RmZoiw8qIOE4LHUpLPliEoZjDoRJjy9wLtBGVc_JHgyG2SBZmXMOp5OMhG9h_9dJI-BGQPngxo8qjaK7qTUWrcbSCCWnJtMh1ul15ZEuB8M7kus/s640/doremon__vuong_quoc_tren_may_001.jpg'),
- 13: ('Bí mật mê cung Bliki (13)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-14bi-mat-me-cung.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhoVSmLn5ndBD_2Q3ypCDbU5ktZHECDwKt3geDicsl90Ozrk5HVQ00gqPRT96LVjvXl_vJyzTrqi_8PdN2kJIde9vtcjeNYrdrHcYL4u3LoWNgEQ_CDBchquGsHthcSwpRqwQQiPBAz-NQ/s640/0002mi9-001_20002.jpg'),
- 14: ('Ba chàng hiệp sĩ mộng mơ (14)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-15ba-chang-hiep.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgQyxGuIEQ948wEUtvFinT43AUGOIayMzdv5T_tzso4ejR62QUkBU-2crXIc4o1NP1nxxUPDkJajTIwNYb4LZm4g4W0AnvV0K6nslDj2nw3YpE8fPPORb9Keqe0Q2uhrHNq-OXLE3lUGkk/s640/001_1Cover.jpg'),
- 15: ('Lạc vào thế giới côn trùng (15)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-15lac-vao-gioi.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEg4J7rB197xoesX06NKNr5LJkAJ2jtSeMFVVIP9xNGQeht0R14QAtqrHY8F9jXSkZFNMFDqKMI7Bo2REJW-QEYZ9hdOlPMGlv_gdUXW9GQEFlRh9Yoy7keDGheEvcUr6LJts6Rj4Kga6Rw/s640/bia.jpg'),
- 17: ('Thành phố thú nhồi bông (17)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-17thanh-pho-thu.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEj-3f9p9mphpTmWFc9Np2PqaJaLmIGndZ4RIBPfxAXjfDApXZSnKIb3Vb_lNW0wWqWs5OpE9FBed_2w4HBX5Qmt580jeFPdtf8QTkUZ4pOinTCthhQZaW11EapWLFmI6ejLZmfVCW2NDHQ/s640/001.jpg'),
- 18: ('Cuộc phưu lưu tới đảo giấu vàng (18)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-18cuoc-phuu-luu.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEjPcBYW7IvWvINCy92v2jrhDlQILNW1zkPw294gQ9Gi0I0ClHHpmI9qwureidb8BNXIU8csxGRyW6jkSg3Lg5zaOHV68jqWkc8nQ2cS4ykIgCEESQaGMoQx6HN9MZkHQXNGbATOJGji6pU/s640/08.18.03.28.04.06.jpg'),
- 19: ('Đi tìm miền đất mới (19)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-19i-tim-mien-at.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEib6skI6a7cICsG3Tqn43foTSCO1R50RyTgMBYGlLQSo__XbvWGaXZ2gNLSrGloN2_qO8mq-Wk2w5gcl2STNo0mH4Cgo9DCW59CXVEYwqaseA3gI2KnsIrqcjCexiY6OgXp_Z33bd3GQNM/s640/truyn-doremon-di-tp-i-tm-min-t-mi-1-638.jpg'),
- 20: ('Truyền thuyết về vua mặt trời (20)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-20truyen-thuyet.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEi5XhoeyWVo-vwkRJu_NVwFWY3IK-lN7W91wLlBQx48zgCIXlHdjRPyl6Ez64R1uC8JbYQrvC76C9L-pODypbKOrW1EBwHo9-tk_lgvIVL5bllWddeM7i39R_EO-4yaWZlLGphljpNVmnY/s640/doremon__truyen_thuyet_ve_vua_mat_troi_nobita_001.jpg'),
- 21: ('Du hành đến vương quốc loài chim (21)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-21du-hanh-en.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhgxl_OPPUKJYxJgXkBupv6F_-QXJvEL4sHONQ9wEcQQC8o-18Mt6d0Jsa3TLQt63A4PqD3FIqLUR1XpQSy7ocErNZIXfgdAEI8u_2EQ8yIjEQ26smgFDIoxxZsUhByLGUzQKmyJzeW-Ts/s640/0.jpg'),
- 22: ('Cuộc chiến ở xứ sở rôbôt (22)',
-      'https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-22cuoc-chien-o.html',
-      'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEh2Y4Nb0cptqn7BP17uT9Kqb_L_RzJ5RgL-L6eXp41xJK6YniopMAksetAIF1OmWY3FNtiiq9j4Theiy382oXULF55JzsnhsVDybnJL77OB5OXi_AaU2dx3k16jz6SsBeo_Fh1IEIw48lc/s640/0.jpg')}
-# Reader DOM independently verified against Pasted text (2)(20261130-090023).txt.
-_CAPTURED_COUNTS = {3: 187, 6: 186}
-_SERIES = {f'doremon-long-{n:02d}': (n, *row) for n,row in _CATALOG.items()}
-# The 20261130-101905 run log has SERIES_QUEUE_VERIFIED for volumes 2–5.
-# Keep their metadata for explicit cover repair, but never enqueue them again.
-_COMPLETED_VOLUMES = frozenset({2, 3, 4, 5})
-SERIES_QUEUE = tuple((key, value[1]) for key,value in _SERIES.items() if value[0] not in _COMPLETED_VOLUMES)
-_SELECTED = os.environ.get('COMIC_ARCHIVER_QUEUE_ITEM') or SERIES_QUEUE[0][0]
-_NUMBER, _TITLE, DEFAULT_START_URL, _THUMBNAIL = _SERIES[_SELECTED]
-SOURCE_NAME = 'blogger-' + _SELECTED
-STATE_STORAGE_MODE = 'scoped'
+_SERIES = {
+    'where-tangents-meet': ('Where Tangents Meet', '1'),
+    'spirit-fingers': ('Spirit Fingers', '1'),
+    'dead-days': ('Dead Days', '1'),
+    'super-secret': ('Super Secret', '0'),
+}
+_QUEUE_ENV = 'COMIC_ARCHIVER_QUEUE_ITEM'
+_ROOT_PATH = Path(__file__).resolve().parents[1]
+_SELECTED = os.environ.get(_QUEUE_ENV) or next(iter(_SERIES))
+TITLE, _START = _SERIES[_SELECTED]
+SERIES_SLUG_HINT = _SELECTED
+SOURCE_NAME = 'toonz-' + _SELECTED
+BASE = 'https://toonz.to/manhwa/' + _SELECTED
+DEFAULT_START_URL = BASE + '/chapter/' + _START
 SOURCE_BROWSER_TRANSPORT = 'extension'
-TITLE_ADAPTER_VERSION = 'blogger-long-doremon-attachment-v1'
-# Match the engine's actual safe_slug(title,44) so recovery and artwork agree.
-SERIES_SLUG_HINT = re.sub(r'[^a-z0-9]+','-',_TITLE.casefold()).strip('-')[:44].rstrip('-')
-ALLOWED_HOSTS = ('truyentranhonlinekt.blogspot.com',)
-BRIDGE_IMAGE_HOSTS = ('blogger.googleusercontent.com', '1.bp.blogspot.com', '2.bp.blogspot.com', '3.bp.blogspot.com', '4.bp.blogspot.com')
-# Identical grants and script digest for ALL queue children; one extension reload.
-EXTENSION_MATCHES = tuple(v[2]+'*' for v in _SERIES.values())
-TITLE_SELECTORS = ('h1.post-title.entry-title',)
-READER_SELECTORS = ('.post-body.entry-content',)
-PAGE_TOTAL_SELECTORS = ('.post-body.entry-content a[imageanchor] > img',)
-CHAPTER_LIST_SELECTORS = CHAPTER_MENU_SELECTORS = NEXT_NAV_SELECTORS = PREV_NAV_SELECTORS = ()
-IMAGE_ATTRIBUTES = ('data-src','data-original','src')
-IMAGE_PLACEHOLDER_URL_MARKERS = ('data:image/gif',)
+STATE_STORAGE_MODE = 'scoped'
+TITLE_ADAPTER_VERSION = 'toonz-four-native-reader-v1'
+ALLOWED_HOSTS = ('toonz.to',)
+BRIDGE_IMAGE_HOSTS = ()
+EXTENSION_MATCHES = tuple('https://toonz.to/manhwa/'+k+'/chapter/*' for k in _SERIES)
+ROOT = 'main div.fixed.inset-0.overflow-y-auto.bg-black'
+READER_SELECTORS = (ROOT,)
+TITLE_SELECTORS = ('main h1','title')
+CHAPTER_LIST_SELECTORS = CHAPTER_MENU_SELECTORS = ()
+NEXT_NAV_SELECTORS = ('a[aria-label="Next chapter"]',)
+PREV_NAV_SELECTORS = ('a[aria-label="Previous chapter"]',)
+PAGE_TOTAL_SELECTORS = (ROOT+' [data-page-index]', ROOT+' span.tabular-nums')
+IMAGE_ATTRIBUTES = ('src',)
+IMAGE_PLACEHOLDER_URL_MARKERS = ('data:image/',)
 SOURCE_CONFIRMED_MISSING_PANELS = {}
 CHAPTER_DOWNLOAD_TRANSPORT = 'ordered-dom'
-_TITLE_PATTERN = re.compile(r'Truy(?:ệ|ê)n dài doremon tập\s*(\d+)\s*:\s*(.+)', re.I)
+
+# Scoped local completion trust: no GitHub/Cloudflare/browser requests, no
+# writes or global run.py changes. Only the parent of this exact four-comic
+# queue filters entries. Child, explicit maintenance and future adapters do not.
+def _last_completion(path):
+    with path.open('rb') as f:
+        f.seek(0,2); end=f.tell(); f.seek(max(0,end-512*1024)); raw=f.read()
+    for line in reversed(raw.splitlines()):
+        try: obj=json.loads(line)
+        except (ValueError,UnicodeError): continue
+        if not isinstance(obj,dict): continue
+        if obj.get('event') in ('RUN_COMPLETE','RUN_PAUSED','QUEUE_SOURCE_GAPS_DEFERRED','SOURCE_BROWSER_UNEXPECTEDLY_CLOSED'):
+            return obj if obj.get('event')=='RUN_COMPLETE' else {}
+    return {}
 
 
-def _same_post(url):
-    u = urlsplit(urljoin(DEFAULT_START_URL, str(url or '')))
-    v = urlsplit(DEFAULT_START_URL)
-    return u.scheme == 'https' and u.netloc == v.netloc and u.path == v.path and not u.query and not u.fragment
-
-
-def _image_url(raw):
+def _local_verified(key, registry, root=_ROOT_PATH):
     try:
-        u=urlsplit(urljoin(DEFAULT_START_URL,str(raw or '')))
-        return u.scheme=='https' and u.hostname in BRIDGE_IMAGE_HOSTS and not u.username and not u.password and not u.port and bool(u.path)
-    except ValueError:
-        return False
+        origin=registry['worker_url'].rstrip('/')
+        if not re.fullmatch(r'https://open-reader\.[A-Za-z0-9-]+\.workers\.dev',origin): return False
+        comic=registry['comics'][key]
+        if not isinstance(comic,dict): return False
+        ids={str(c['id']) for c in comic['chapters']}
+        d=root/'.archiver_state'/'sites'/('toonz-'+key)
+        event=_last_completion(d/'events.jsonl')
+        if not (event.get('all_published') is True and event.get('reader_mode')=='shared-worker' and str(event.get('reader_url','')).rstrip('/')==origin): return False
+        dbpath=d/'state.sqlite'
+        if not dbpath.is_file(): return False
+        with contextlib.closing(sqlite3.connect(dbpath.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            opts=dict(db.execute("SELECT key,value FROM options WHERE key IN ('series_slug','chapter_catalog_complete','chapter_catalog_total')"))
+            opts={k:json.loads(v) for k,v in opts.items()}
+            rows=db.execute('SELECT chapter_id,url,status,published_url,repository,commit_sha FROM chapters').fetchall()
+        if (not rows or opts.get('series_slug')!=key or opts.get('chapter_catalog_complete') is not True or
+            opts.get('chapter_catalog_total')!=len(rows) or event.get('chapters')!=len(rows) or ids!={str(r[0]) for r in rows}): return False
+        prefix='https://toonz.to/manhwa/'+key+'/chapter/'
+        return all(status=='PUBLISHED_VERIFIED' and repo and sha and
+                   str(url).startswith(prefix) and re.fullmatch(r'\d+(?:\.\d+)?/?',str(url)[len(prefix):]) and
+                   published==origin+'/comics/'+key+'/?chapter='+quote(str(cid),safe='')
+                   for cid,url,status,published,repo,sha in rows)
+    except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,AttributeError): return False
 
 
-def _document(soup, page_url=None):
-    canonical=soup.select_one('link[rel="canonical"]')
-    head=soup.select_one('h1.post-title.entry-title')
-    if (page_url is not None and not _same_post(page_url)) or not canonical or not _same_post(canonical.get('href')):
-        raise RuntimeError(f'Blogger volume {_NUMBER}: canonical document mismatch')
-    m=_TITLE_PATTERN.fullmatch(head.get_text(' ',strip=True)) if head else None
-    if not m or int(m[1])!=_NUMBER:
-        raise RuntimeError(f'Blogger volume {_NUMBER}: native post title/number mismatch: {head.get_text(" ",strip=True) if head else "missing"}')
-    roots=soup.select(READER_SELECTORS[0])
-    if len(roots)!=1:
-        raise RuntimeError(f'Blogger volume {_NUMBER}: expected exactly one article reader, found {len(roots)}')
-    return roots[0]
+def _pending_queue(root=_ROOT_PATH):
+    try: registry=json.loads((root/'.archiver_state'/'open_reader_registry.json').read_text(encoding='utf-8'))
+    except (OSError,ValueError): registry={}
+    pending=[]
+    for key,(title,_) in _SERIES.items():
+        if _local_verified(key,registry,root):
+            print(f'TOONZ_FOUR_QUEUE_SKIP_VERIFIED {title}: trusted local final publication receipt; zero remote rechecks',flush=True)
+        else: pending.append((key,title))
+    return tuple(pending)
 
 
-# Catalog identity is structural, not a CDN allowlist. The ordered-DOM
-# bridge independently verifies the exact reader slot and its live resource.
-# Do NOT broaden extension permissions or make independent requests for an
-# unfamiliar CDN. _image_url remains strict for _download_cover.
-_slot_diagnostics = set()
+SERIES_QUEUE = tuple((key,title) for key,(title,_) in _SERIES.items())
+if (not os.environ.get(_QUEUE_ENV) and Path(sys.argv[0]).name.lower()=='run.py' and
+        set(sys.argv[1:]).issubset({'--queue','--authorized','--no-shutdown','--shutdown-on-complete'})):
+    SERIES_QUEUE=_pending_queue()
+    if not SERIES_QUEUE:
+        # run.py otherwise treats an empty queue as a single-comic run.
+        print('TOONZ_FOUR_QUEUE_COMPLETE: all four locally verified; no browser, API calls, deployment or shutdown.',flush=True)
+        raise SystemExit(0)
 
 
-def _native_image_link(raw):
-    """Recognize a declared link without granting network access."""
-    if not raw or not str(raw).strip():
-        return False
-    try:
-        u=urlsplit(urljoin(DEFAULT_START_URL,str(raw).strip()))
-        return u.scheme in ('http','https') and bool(u.hostname and u.path) and not u.username and not u.password and not u.port
-    except ValueError:
-        return False
+def _number(value):
+    text=str(value or '0') if value==0 else str(value or '')
+    if not re.fullmatch(r'\d+(?:\.\d+)?',text): return None
+    return format(Decimal(text).normalize(),'f')
 
 
-def _describe_slot(j, im, anchor):
-    # Print the real source attributes, not a guessed reason. Keep long inline
-    # data and query strings out of logs; never print an entire data URI.
-    def show(raw):
-        raw=str(raw or '').strip()
-        if raw.lower().startswith('data:'):
-            return raw.split(',',1)[0][:80]+' [inline data omitted]'
-        return raw.split('?',1)[0][:350]
-    fields={k:show(im.get(k)) for k in ('src','data-src','data-original','data-lazy-src','srcset','data-srcset','alt') if im.has_attr(k)}
-    if anchor:fields['imageanchor_href']=show(anchor.get('href'))
-    line=f'BLOGGER_NATIVE_SLOT_SOURCE volume={_NUMBER} image={j} attributes={json.dumps(fields,ensure_ascii=True)}; retaining native slot for scoped browser validation'
-    if line not in _slot_diagnostics:
-        _slot_diagnostics.add(line)
-        print(line,flush=True)
-
-
-def _slots(soup, page_url):
-    root=_document(soup,page_url)
-    images=[i for i in root.select('img') if not i.find_parent(['noscript','script'])]
-    if not images:
-        raise RuntimeError(f'Blogger volume {_NUMBER}: native article image list is empty')
-    for j,im in enumerate(images,1):
-        anchor=im.find_parent('a',attrs={'imageanchor':True})
-        # A native image anchor or Blogger's declared original dimensions
-        # identifies the slot even if src is lazy, absent, or on another CDN.
-        # The matching JS still enumerates all article IMG elements in order.
-        if not ((anchor and _native_image_link(anchor.get('href'))) or (im.get('data-original-width') and im.get('data-original-height'))):
-            _describe_slot(j,im,anchor)
-            raise RuntimeError(f'Blogger volume {_NUMBER}: unrecognized article image {j}; refusing to silently drop it')
-        if '<' in str(im.get('src','')) or not any(_image_url(im.get(k)) for k in IMAGE_ATTRIBUTES if im.get(k)):
-            _describe_slot(j,im,anchor)
-            # A missing or unfamiliar declared URL is not proof of a server
-            # failure. Retain this exact ordinal; generic ordered-DOM acquisition
-            # must prove decoded bytes or affirmative source-error evidence.
-    if _NUMBER in _CAPTURED_COUNTS and len(images)!=_CAPTURED_COUNTS[_NUMBER]:
-        raise RuntimeError(f'Blogger volume {_NUMBER}: live image count {len(images)} differs from captured count {_CAPTURED_COUNTS[_NUMBER]}; check source')
-    return images
-
-
-def title_from_html(soup):
-    # Empty startup HTML is permitted; nonempty actual posts must match the catalog.
-    if soup.select_one('h1.post-title.entry-title'):
-        _document(soup)
-    return _TITLE
-
-
-def series_slug_from_url(url):
-    return SERIES_SLUG_HINT if _same_post(url) else None
+def _chapter_url(raw):
+    try: u=urlsplit(urljoin(BASE+'/',str(raw or '')))
+    except ValueError: return None
+    if (u.scheme,u.netloc)!=('https','toonz.to') or u.query: return None
+    m=re.fullmatch(re.escape(urlsplit(BASE).path)+r'/chapter/(\d+(?:\.\d+)?)/?',u.path)
+    return BASE+'/chapter/'+m[1] if m else None
 
 
 def chapter_identity(anchor,url,label):
-    if not _same_post(url):raise RuntimeError('Outside selected volume')
-    return '1'
+    u=_chapter_url(url)
+    return _number(u.rsplit('/',1)[-1]) if u else None
 
 
-def chapter_title_from_html(soup,fallback):
-    _document(soup)
-    return _TITLE
+def series_slug_from_url(url): return SERIES_SLUG_HINT if _chapter_url(url) else None
+
+
+def _text(v):
+    return ' '.join(str(v or '').translate(dict.fromkeys(map(ord,'\u200b\u200c\u200d\u200e\u200f\ufeff'))).split())
+
+
+def _label(n,title=None):
+    t=_text(title)
+    return 'Ch. '+n+(': '+t if t else '')
+
+
+def _parse_label(t):
+    m=re.match(r'^(?:ch(?:apter)?\.?\s*)?(\d+(?:\.\d+)?)(?=$|[\s:–—-])\s*[:–—-]?\s*(.*)$',_text(t),re.I)
+    return (_number(m[1]),_text(m[2])) if m else (None,'')
+
+
+def _canonical(s):
+    el=s.select_one('link[rel="canonical"]')
+    return _chapter_url(el.get('href')) if el else None
+
+
+def title_from_html(s):
+    if s.select_one(ROOT) and (_canonical(s) or s.select_one(ROOT+' a[href="'+urlsplit(BASE).path+'"]')): return TITLE
+    return None
+
+
+def _document(raw,url):
+    s=BeautifulSoup(raw,'html.parser') if isinstance(raw,str) else raw
+    u=_chapter_url(url)
+    roots=s.select(ROOT)
+    canonical=s.select_one('link[rel="canonical"]')
+    if not u or len(roots)!=1 or (canonical and canonical.get('href') and _canonical(s)!=u):
+        raise RuntimeError('Toonz reader route/root not ready: '+str(url))
+    # Do not depend on an exact spelling of the optional reader heading.
+    return s,u,roots[0]
+
+
+def _walk(x):
+    if isinstance(x,dict):
+        yield x
+        for v in x.values(): yield from _walk(v)
+    elif isinstance(x,list):
+        for v in x: yield from _walk(v)
+
+
+def _flight(s):
+    chunks=[]
+    for script in s.select('script'):
+        raw=(script.string or '').strip().rstrip(';').strip()
+        if not raw.startswith('self.__next_f.push(') or not raw.endswith(')'): continue
+        try:
+            packet=json.loads(raw[len('self.__next_f.push('):-1])
+            if packet[0]==1 and isinstance(packet[1],str): chunks.append(packet[1])
+        except (ValueError,TypeError,IndexError): continue
+    for line in ''.join(chunks).splitlines():
+        _,sep,data=line.partition(':')
+        if not sep: continue
+        try: yield from _walk(json.loads(data))
+        except (ValueError,TypeError): continue
+
+
+def _reader_records(s,u):
+    n=chapter_identity(None,u,'')
+    objects=list(_flight(s)); parents=[]
+    for x in objects:
+        c=x.get('comic'); ch=x.get('chapter')
+        if isinstance(c,dict) and c.get('slug')==_SELECTED and isinstance(ch,dict) and _number(ch.get('chapterNumber'))==n:
+            parents.append(x)
+    return objects,parents
+
+
+def _row_url(rec):
+    n=_number(rec.get('chapterNumber'))
+    if n is None: return None,None
+    slug=str(rec.get('slug') or '')
+    m=re.fullmatch(r'chapter-(\d+(?:\.\d+)?)',slug)
+    return n,BASE+'/chapter/'+(m[1] if m and _number(m[1])==n else n)
+
+
+def _chapter_info(raw,url):
+    s,u,root=_document(raw,url); n=chapter_identity(None,u,'')
+    objects,parents=_reader_records(s,u)
+    rows={}; by_id={}; counts=[]; subtitle=''; neighbors={}
+    def add(rec):
+        if not isinstance(rec,dict): return
+        k,route=_row_url(rec)
+        if k is None: return
+        t=_text(rec.get('title'))
+        if k not in rows or (t and rows[k][0]==_label(k)):
+            rows[k]=(_label(k,t),route)
+        if rec.get('id') is not None: by_id[str(rec['id'])]=k
+    for p in parents:
+        ch=p['chapter']; add(ch)
+        subtitle=subtitle or _text(ch.get('title'))
+        for rec in p.get('allChapters') or []: add(rec)
+        for direction,field in [('Previous','prevChapter'),('Next','nextChapter')]:
+            if field not in p: continue
+            rec=p[field]
+            if rec is None: neighbors.setdefault(direction,None)
+            elif isinstance(rec,dict):
+                add(rec); _,route=_row_url(rec)
+                if route: neighbors[direction]=route
+    for obj in objects:
+        if obj.get('comicSlug')!=_SELECTED: continue
+        if type(obj.get('chapterCount')) is int and obj['chapterCount']>0: counts.append(obj['chapterCount'])
+        for rec in obj.get('initialChapters') or []: add(rec)
+    # Some Flight catalogs refer to their first/latest record rather than
+    # embedding it. Resolve only same-series native objects, when available.
+    for obj in objects:
+        if obj.get('slug')==_SELECTED and isinstance(obj.get('first'),dict): add(obj['first'])
+        if obj.get('slug')==_SELECTED and isinstance(obj.get('latest'),dict): add(obj['latest'])
+    menus=[]
+    for menu in root.select('select[aria-label="Chapter"]'):
+        keys=set()
+        for opt in menu.select('option'):
+            value=_text(opt.get('value')); shown=_text(opt.get_text(' ',strip=True))
+            parsed,t=_parse_label(shown)
+            k=by_id.get(value) or parsed
+            route=_chapter_url(value) if '/chapter/' in value else None
+            if route: k=chapter_identity(None,route,'')
+            if k is None: continue # metadata placeholders/unknown labels are optional
+            if k in rows: route=rows[k][1]
+            route=route or BASE+'/chapter/'+k
+            if k not in rows or (t and parsed==k and rows[k][0]==_label(k)):
+                rows[k]=(_label(k,t if parsed==k else ''),route)
+            if k==n and parsed==n and t: subtitle=subtitle or t
+            keys.add(k)
+        if keys: menus.append(keys)
+    # Native chapter header or OG title is a best-effort subtitle, not a gate.
+    if not subtitle:
+        og=s.select_one('meta[property="og:title"]')
+        if og:
+            k,t=_parse_label(re.split(r'\s+[–—]\s+',og.get('content',''),maxsplit=1)[0])
+            if k==n: subtitle=t
+    if not subtitle and n in rows and rows[n][0]!=_label(n):
+        subtitle=rows[n][0].partition(': ')[2]
+    rows[n]=(_label(n,subtitle),u)
+    # Native Next/Previous links outrank optional serialized metadata.
+    for direction in ('Previous','Next'):
+        label=direction+' chapter'
+        links={v for a in root.select(f'a[aria-label="{label}"]') if (v:=_chapter_url(a.get('href')))}
+        if len(links)>1: raise RuntimeError('Conflicting native '+label+' links')
+        if links: neighbors[direction]=next(iter(links))
+        elif root.select_one(f'button[aria-label="{label}"][disabled]'):
+            neighbors.setdefault(direction,None)
+    seo=s.select_one('meta[name="description"]')
+    m=re.search(r'\b(\d+)\s+chapters\b',seo.get('content','') if seo else '',re.I)
+    advertised=max(counts) if counts else int(m[1]) if m else None
+    # Native list can be partial even when fully hydrated; no subtitle or
+    # duplicate-menu formatting requirement. Fast path requires count and
+    # agreement with adjacent native links; otherwise walk actual neighbors.
+    ordered=sorted(rows,key=Decimal)
+    full=bool(advertised and len(ordered)>=advertised and len(ordered)>1 and
+              (any(set(ordered).issubset(menu) for menu in menus) or any(c==len(ordered) for c in counts)))
+    if full:
+        i=ordered.index(n)
+        for direction,expected in [('Previous',ordered[i-1] if i else None),('Next',ordered[i+1] if i+1<len(ordered) else None)]:
+            if direction in neighbors:
+                observed=chapter_identity(None,neighbors[direction],'') if neighbors[direction] else None
+                if observed!=expected: full=False
+    return {'url':u,'number':n,'label':rows[n][0],'rows':rows,'neighbors':neighbors,'advertised':advertised,'full':full}
+
+
+def _quiet(fn,page):
+    last=None
+    for delay in (0,2,10):
+        if delay: time.sleep(delay)
+        try:
+            raw=page.content(); return fn(raw,page.url)
+        except (RuntimeError,ValueError,ArithmeticError) as e: last=e
+    raise last
 
 
 def custom_chapters(raw_html,page_url,chapter_class):
-    _slots(BeautifulSoup(raw_html,'html.parser'),page_url)
-    return [chapter_class('1',_TITLE,DEFAULT_START_URL)]
+    info=_chapter_info(raw_html,page_url)
+    # Only return an independently credible full list, never the single
+    # provisional dropdown. Browser fallback proves native endpoints.
+    if not info['full']: return None
+    return [chapter_class(k,*info['rows'][k]) for k in sorted(info['rows'],key=Decimal)]
 
 
-def _quiet(page,fn):
-    for delay in (0,2,10):
-        if delay:time.sleep(delay)
-        try:return fn(page.content(),page.url)
-        except (RuntimeError,ValueError) as exc:
-            failure=exc
-            if delay==2:print('BROWSER_READER_QUIET_WAIT: '+str(exc)+'; waiting 10s without interaction',flush=True)
-    raise failure
+def _info_ready(raw,url):
+    info=_chapter_info(raw,url)
+    if not info['full'] and any(d not in info['neighbors'] for d in ('Previous','Next')):
+        raise RuntimeError('Native Toonz chapter navigation not ready')
+    return info
 
 
 def custom_browser_chapters(context,seed_url,seed_html,chapter_class,visit):
-    try: rows=custom_chapters(seed_html,seed_url,chapter_class)
-    except (RuntimeError,ValueError):
-        if not context.pages:raise RuntimeError('Managed Blogger reader tab missing')
-        rows=_quiet(context.pages[0],lambda raw,url:custom_chapters(raw,url,chapter_class))
-    print(f'BLOGGER_SINGLE_VOLUME_CATALOG volume={_NUMBER} chapters=1 title={_TITLE}',flush=True)
-    return rows
+    page=context.pages[0] if context.pages else context.new_page()
+    try: initial=_info_ready(seed_html,seed_url)
+    except (RuntimeError,ValueError,ArithmeticError): initial=_quiet(_info_ready,page)
+    if not initial['full']:
+        # Give client hydration a short quiet opportunity to populate the
+        # dropdown; an actually partial menu is not a metadata failure.
+        time.sleep(2)
+        try:
+            newer=_info_ready(page.content(),page.url)
+            if newer['url']==initial['url']: initial=newer
+        except (RuntimeError,ValueError,ArithmeticError): pass
+    # Fast path if the complete native menu is already present; validate
+    # first/last boundaries via their actual routes, not guessed counts.
+    if initial['full']:
+        ordered=sorted(initial['rows'],key=Decimal); rows=dict(initial['rows']); valid=True
+        for k,direction in ((ordered[0],'Previous'),(ordered[-1],'Next')):
+            route=rows[k][1]
+            if _chapter_url(page.url)!=route: visit(page,route)
+            info=_quiet(_info_ready,page)
+            if info['url']!=route or direction not in info['neighbors'] or info['neighbors'][direction] is not None:
+                valid=False; break
+            if info['label']!=_label(k): rows[k]=(info['label'],route)
+        if valid:
+            print(f'NATIVE_TOONZ_MENU_COMPLETE series={_SELECTED} chapters={len(rows)}',flush=True)
+            return [chapter_class(k,*rows[k]) for k in ordered]
+        if _chapter_url(page.url)!=initial['url']: visit(page,initial['url'])
+        initial=_quiet(_info_ready,page)
+    print(f'NATIVE_TOONZ_PARTIAL_MENU series={_SELECTED} advertised={initial["advertised"]}; following native chapter links, no image acquisition',flush=True)
+    known={initial['number']:(initial['label'],initial['url'])}
+    for direction,sign in (('Previous',-1),('Next',1)):
+        cur=initial
+        while True:
+            if direction not in cur['neighbors']: raise RuntimeError('Native '+direction+' chapter control not ready')
+            nxt=cur['neighbors'][direction]
+            if nxt is None: break
+            k=chapter_identity(None,nxt,'')
+            if k in known or (Decimal(k)-Decimal(cur['number']))*sign<=0:
+                raise RuntimeError('Native Toonz navigation loop or order conflict: '+str(nxt))
+            if len(known)>=1000: raise RuntimeError('Native Toonz catalog exceeds existing 1000-chapter discovery limit')
+            visit(page,nxt); info=_quiet(_info_ready,page)
+            if info['url']!=nxt or info['number']!=k: raise RuntimeError('Native chapter navigation redirected')
+            label=info['label']
+            if label==_label(k) and k in initial['rows']: label=initial['rows'][k][0]
+            known[k]=(label,nxt);cur=info
+            print(f'NATIVE_TOONZ_DISCOVERED series={_SELECTED} chapter={k} discovered={len(known)} title={label}',flush=True)
+        # The next traversal uses the saved original seed's native next URL.
+    if initial['advertised'] and len(known)!=initial['advertised']:
+        print(f'NATIVE_TOONZ_CATALOG_COUNT_NOTE native_chain={len(known)} advertised={initial["advertised"]}; trusted explicit native endpoints',flush=True)
+    return [chapter_class(k,*known[k]) for k in sorted(known,key=Decimal)]
+
+
+def title_catalog_url(saved_url):
+    # Actual chapter titles are acquired from each visited reader. Do not
+    # issue a separate metadata GET to a known-partial chapter menu.
+    return ''
+
+
+def chapter_title_from_html(s,fallback):
+    try:
+        u=_canonical(s)
+        if not u: return fallback
+        info=_chapter_info(s,u)
+        return info['label'] if info['label']!=_label(info['number']) else fallback
+    except Exception: return fallback # optional subtitle never interrupts acquisition
+
+
+def _state(raw,url,expected=None):
+    s,u,root=_document(raw,url)
+    if expected and u!=_chapter_url(expected): raise RuntimeError('Wrong Toonz chapter')
+    # Scroll mode: the supplied Super Secret snapshot has seven stable
+    # data-page-index wrappers, although only five IMG nodes are mounted.
+    wrappers=root.select('[data-page-index]')
+    if wrappers:
+        indices=[w.get('data-page-index') for w in wrappers]
+        if indices!=[str(i) for i in range(len(wrappers))] or len(wrappers)>2000:
+            raise RuntimeError('Native scroll-page slots are incomplete or unordered')
+        for i,w in enumerate(wrappers,1):
+            imgs=w.select(':scope > img[data-dimmable]')
+            if len(imgs)>1 or (imgs and re.fullmatch(r'Page \d+',str(imgs[0].get('alt',''))) and imgs[0]['alt']!=f'Page {i}'):
+                raise RuntimeError('Native scroll-page image identity mismatch')
+        # Cross-check explicit image array length when the reader has it.
+        _,parents=_reader_records(s,u)
+        totals={len(p['chapter']['images']) for p in parents if isinstance(p['chapter'].get('images'),list) and p['chapter']['images']}
+        if totals and totals!={len(wrappers)}: raise RuntimeError('Native reader wrappers disagree with image count')
+        return 'strip',None,len(wrappers)
+    counters=set()
+    for span in root.select('span.tabular-nums'):
+        m=re.fullmatch(r'(\d+)\s*/\s*(\d+)',_text(span.get_text(' ',strip=True)))
+        if m: counters.add(tuple(map(int,m.groups())))
+    if len(counters)!=1: raise RuntimeError('Native reader page slots or counters not ready')
+    current,total=next(iter(counters))
+    if not 1<=current<=total<=2000: raise RuntimeError('Invalid native page counter')
+    return 'page',current,total
+
+
+_MODES={}
+
+def after_chapter_visit(page,page_url):
+    mode,_,total=_quiet(lambda raw,url:_state(raw,url,page_url),page)
+    _MODES[page_url]=mode
+    print(f'NATIVE_TOONZ_READER_READY series={_SELECTED} mode={mode} pages={total}',flush=True)
 
 
 def script_download_expected(raw_html,page_url):
-    return [(str(i),DEFAULT_START_URL+'#reader-page-'+str(i)) for i in range(1,len(_slots(BeautifulSoup(raw_html,'html.parser'),page_url))+1)]
+    _,_,total=_state(raw_html,page_url)
+    u=_chapter_url(page_url)
+    return [(str(i),u+'#reader-page-'+str(i)) for i in range(1,total+1)]
 
 
-def title_catalog_url(saved_url):return DEFAULT_START_URL
+def _click_page(page,direction):
+    label=direction+' page'
+    selectors=[ROOT+f' button.fixed[aria-label="{label}"]',
+               ROOT+f' .cursor-pointer button:not(.fixed)[aria-label="{label}"]',
+               ROOT+f' footer button[aria-label="{label}"]']
+    for selector in selectors:
+        try: return page.context.bridge.rpc('catalog_button',{'url':page.url,'selector':selector},timeout=35)
+        except RuntimeError as e:
+            if 'Expected exactly one enabled catalog button; found 0' not in str(e): raise
+    raise RuntimeError('Native '+label+' button is not visible/enabled')
 
-def native_chapter_titles_from_catalog(raw_html,page_url):
-    _document(BeautifulSoup(raw_html,'html.parser'),page_url)
-    return {'1':_TITLE}
 
-def captured_native_chapter_titles():return {'1':_TITLE}
-def accept_catalog_title(chapter_id,title):return str(chapter_id)=='1' and title==_TITLE
-
-# This expression is deliberately independent of the selected queue member.
-# It does not change reader structure, click links, fetch arbitrary URLs or execute
-# a second RPC. It repairs only a proven malformed src using the same image's
-# explicit native Blogger full-image link, not an inferred CDN path. No access
-# denial or ordinary slow/broken but well-formed URL triggers this repair.
-# Stable slot identity and selectors preserve existing checkpoints.
-CHAPTER_DOWNLOAD_JS = r"""(() => {
-  const root = document.querySelector('.post-body.entry-content');
-  const canonical = document.querySelector('link[rel="canonical"]')?.href;
-  if (!root || document.querySelectorAll('.post-body.entry-content').length !== 1 || !canonical || canonical !== location.href)
-    return {url:canonical||location.href,items:[],total:0,loaded:0};
-  const images = [...root.querySelectorAll('img')].filter(im=>!im.closest('noscript,script'));
-  const nativeHosts = new Set(['blogger.googleusercontent.com','1.bp.blogspot.com','2.bp.blogspot.com','3.bp.blogspot.com','4.bp.blogspot.com']);
-  const repairs = [];
-  for (const [j,im] of images.entries()) {
-    const src = im.getAttribute('src') || '';
-    // In the actual volume 6 HTML, six SRC attributes swallowed an HTML tag
-    // fragment. Only repair that explicit corruption, not a network failure.
-    if (!/<div\s+class\s*=/i.test(src)) continue;
-    const a = im.closest('a[imageanchor]');
-    if (!a || !root.contains(a) || a.querySelectorAll('img').length !== 1 ||
-        !/^[1-9]\d*$/.test(im.getAttribute('data-original-width')||'') ||
-        !/^[1-9]\d*$/.test(im.getAttribute('data-original-height')||'')) continue;
-    const href = a.getAttribute('href') || '';
-    if (!/^https:\/\//i.test(href) || /[<>\s]/.test(href)) continue;
-    let u; try {u=new URL(href);} catch {continue;}
-    if (u.protocol !== 'https:' || !nativeHosts.has(u.hostname) || u.username || u.password || u.port ||
-        !/\.(?:jpe?g|png|webp|gif|avif)$/i.test(u.pathname)) continue;
-    // The same anchor is the ordinary public full-size image the user could
-    // click. Assign only its exact declared URL; leave DOM order unchanged.
-    im.removeAttribute('srcset'); im.removeAttribute('sizes');
-    im.setAttribute('src',href);
-    repairs.push(j+1);
-    console.info('BLOGGER_MALFORMED_SRC_REPAIRED slot='+String(j+1),u.href);
-  }
-  const path = im => {
-    const bits=[];
-    for(let e=im;e && e!==root;e=e.parentElement){
-      const p=e.parentElement;if(!p)return '';
-      bits.unshift(e.localName+':nth-child('+([...p.children].indexOf(e)+1)+')');
-    }
-    return ':scope > '+bits.join(' > ');
-  };
-  const items=images.map((im,j)=>{
-    const n=j+1,k=String(n);
-    return {key:k,order:n,url:canonical+'#reader-page-'+k,filename:k.padStart(4,'0')+'.png',selector:path(im),width:0,height:0};
-  });
-  return {url:canonical,items,total:items.length,repaired:repairs,loaded:images.filter(im=>im.complete&&im.naturalWidth>1&&im.naturalHeight>1&&/^https:/i.test(im.currentSrc||im.src)).length};
-})()"""
-
-# === Homepage artwork: use the EXISTING D1 schema, not a new storage system. ===
-# There is no post-publish adapter hook in this release. Stage artwork before
-# acquisition, after the engine's rights gate, so it exists before the comic
-# can become published. The homepage only lists published comics. The operation
-# is idempotent, confined to this one slug, and verified by reading D1 back.
-# This intentionally does not modify the generic publisher or bypass site login:
-# it uses the account owner's already-authenticated local Wrangler CLI.
-
-def _cover_jpeg(raw):
-    from PIL import Image, ImageOps
-    with Image.open(io.BytesIO(raw)) as im:
-        fmt=im.format
-        im.load()
-        im=ImageOps.exif_transpose(im)
-        # 64 KiB JPEG keeps its base64 SQL literal comfortably bounded.
-        # Preserve exact original JPEG bytes when already suitable.
-        if fmt=='JPEG' and len(raw)<=65536 and im.width<=600 and im.height<=900 and im.getexif().get(274,1)==1:
-            return raw
-        im=im.convert('RGBA')
-        bg=Image.new('RGB',im.size,'white');bg.paste(im,mask=im.getchannel('A'));im=bg
-        im.thumbnail((600,900),Image.Resampling.LANCZOS)
+def prepare_ordered_dom_slot(page,chapter_url,ordinal):
+    # Generic ordered-DOM positioning already scrolls the exact native slot
+    # wrapper into view, even before its child IMG mounts. No extra polls for
+    # every strip page. Paginated mode uses the native page buttons instead.
+    if _MODES.get(chapter_url)=='strip': return
+    mode,current,total=_state(page.content(),page.url,chapter_url)
+    if mode=='strip': return
+    if not 1<=ordinal<=total: raise RuntimeError('Page ordinal outside native count')
+    while current!=ordinal:
+        step=1 if ordinal>current else -1; want=current+step
+        _click_page(page,'Next' if step==1 else 'Previous')
+        deadline=time.monotonic()+20
         while True:
-            for quality in (92,86,80,72,64,56):
-                out=io.BytesIO();im.save(out,format='JPEG',quality=quality,optimize=True)
-                if len(out.getvalue())<=65536:return out.getvalue()
-            if min(im.size)<100:raise RuntimeError('Cannot fit homepage cover within bounded artwork payload')
-            im.thumbnail((max(1,int(im.width*.8)),max(1,int(im.height*.8))),Image.Resampling.LANCZOS)
+            try: newmode,index,count=_state(page.content(),page.url,chapter_url)
+            except RuntimeError: newmode,index,count=None,None,None
+            if newmode=='page' and count==total and index==want: current=index; break
+            if newmode and (newmode!='page' or count!=total): raise RuntimeError('Native reader mode/count changed')
+            if time.monotonic()>=deadline: raise RuntimeError('Native page control did not reach '+str(want))
+            time.sleep(.25)
 
 
-def _download_cover(engine):
-    import requests
-    from reusable.source_session import SourceRequestGuard
-    if not _image_url(_THUMBNAIL):raise RuntimeError('Invalid captured homepage thumbnail host')
-    guard=SourceRequestGuard(engine.DATA,min_interval_seconds=engine.CONFIG.get('source_min_host_interval_seconds',1.5),max_inline_wait_seconds=engine.CONFIG.get('source_max_inline_wait_seconds',25),emit=engine.event)
-    guard.before(_THUMBNAIL,operation='homepage-thumbnail')
-    with requests.get(_THUMBNAIL,timeout=(15,45),stream=True,allow_redirects=False,headers={'Accept':'image/*'}) as response:
-        guard.response(_THUMBNAIL,response.status_code,dict(response.headers))
-        response.raise_for_status()
-        if response.status_code!=200:raise RuntimeError('Homepage thumbnail HTTP '+str(response.status_code))
-        data=bytearray()
-        for chunk in response.iter_content(65536):
-            data.extend(chunk)
-            if len(data)>10*1024*1024:raise RuntimeError('Homepage thumbnail exceeds bounded download size')
-    return _cover_jpeg(bytes(data))
-
-
-def _d1_diagnostic(proc):
-    # Preserve useful CLI diagnostics without dumping image base64 or SQL literals.
-    def clean(value):
-        value=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', str(value or ''))
-        value=re.sub(r'[A-Za-z0-9+/]{128,}={0,2}', '[large payload omitted]', value)
-        return value[-600:].strip()
-    return f'exit={proc.returncode}; stdout={clean(proc.stdout)!r}; stderr={clean(proc.stderr)!r}'
-
-
-def _d1_results(proc):
-    if proc.returncode:raise RuntimeError('Wrangler artwork query failed: '+_d1_diagnostic(proc))
-    # Wrangler can prefix/suffix JSON with informational text. Accept only a
-    # complete D1 result envelope, never infer success from a banner or exit 0.
-    raw=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', str(proc.stdout or '')).lstrip('\ufeff')
-    decoder=json.JSONDecoder()
-    candidates=[raw.lstrip()]+[raw[m.start():].lstrip() for m in re.finditer(r'(?m)^\s*(?=[\[{])',raw)]
-    for candidate in candidates:
-        try:obj,_=decoder.raw_decode(candidate)
-        except ValueError:continue
-        if isinstance(obj,dict) and isinstance(obj.get('result'),list):obj=obj['result']
-        if not isinstance(obj,list) or not obj or any(not isinstance(x,dict) or 'success' not in x for x in obj):continue
-        if any(x.get('success') is not True for x in obj):raise RuntimeError('D1 artwork query reported failure: '+_d1_diagnostic(proc))
-        return obj
-    raise RuntimeError('Wrangler artwork query did not return a D1 JSON result: '+_d1_diagnostic(proc))
-
-
-def _write_cover_and_verify(engine,args,sql_file,slug,encoded,digest):
-    # --file can succeed without emitting a machine-readable result (observed
-    # on Windows). Never demand JSON from a mutation; verify actual stored bytes.
-    write=engine.npx_wrangler(args+['--file',str(sql_file)],check=False)
-    try:
-        result=_d1_results(engine.npx_wrangler(args+['--command',f"SELECT jpeg,revision FROM comic_artwork_v1 WHERE slug='{slug}';"],check=False))
-        rows=result[-1].get('results',[])
-        if len(rows)!=1 or rows[0].get('jpeg')!=encoded or rows[0].get('revision')!=digest:
-            raise RuntimeError('D1 homepage cover bytes/revision readback mismatch')
-    except (RuntimeError,ValueError) as exc:
-        raise RuntimeError(f'Homepage cover could not be verified for {slug}: {exc}; SQL-file operation: {_d1_diagnostic(write)}') from exc
-    # A nonzero exit after a committed write is recoverable only with exact proof.
-    if write.returncode:print('BLOGGER_COVER_WRITE_RECOVERED_BY_READBACK slug='+slug,flush=True)
-
-
-def _save_cover(engine):
-    from reusable import open_reader
-    cfg_path=engine.ROOT/'.archiver_state'/'open_reader_journey.json'
-    if not cfg_path.is_file():raise RuntimeError('Homepage cover requires the existing Open Reader Your Journey D1 configuration: '+str(cfg_path))
-    dbid=json.loads(cfg_path.read_text(encoding='utf-8')).get('database_id','')
-    if not re.fullmatch(r'[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}',dbid):raise RuntimeError('Invalid existing Journey database UUID')
-    slug=engine.safe_slug(_TITLE,44)
-    if slug!=SERIES_SLUG_HINT:raise RuntimeError('Artwork slug differs from archive slug')
-    existing=open_reader.load_state(engine.ROOT).get('comics',{}).get(slug)
-    if existing and existing.get('title')!=_TITLE:raise RuntimeError('Existing comic title/slug conflict; not overwriting artwork')
-    marker=engine.DATA/'homepage-cover-receipt.json'; cover=engine.DATA/'homepage-cover.jpg'
-    if marker.is_file() and cover.is_file():
-        try:
-            saved=json.loads(marker.read_text(encoding='utf-8'))
-            if saved=={'slug':slug,'database_id':dbid,'url':_THUMBNAIL,'sha256':hashlib.sha256(cover.read_bytes()).hexdigest()}:return
-        except (OSError,ValueError):pass
-    jpeg=_download_cover(engine); digest=hashlib.sha256(jpeg).hexdigest(); encoded=base64.b64encode(jpeg).decode('ascii')
-    # Reuse a unique already-selected account when present; never guess among conflicting accounts.
-    account_file=engine.DATA/'cloudflare_account.txt'
-    if not account_file.exists():
-        paths=[engine.ROOT/'.archiver_state'/'cloudflare_account.txt',*(engine.ROOT/'.archiver_state'/'sites').glob('*/cloudflare_account.txt')]
-        ids={p.read_text(encoding='utf-8').strip() for p in paths if p.is_file()}
-        ids={i for i in ids if re.fullmatch(r'[a-fA-F0-9]{32}',i)}
-        if len(ids)==1:account_file.parent.mkdir(parents=True,exist_ok=True);account_file.write_text(next(iter(ids)),encoding='utf-8')
-    engine.select_cloudflare_account()
-    with tempfile.TemporaryDirectory(prefix='comic-artwork-') as folder:
-        folder=Path(folder); cfg=folder/'wrangler.json'
-        cfg.write_text(json.dumps({'name':'open-reader','compatibility_date':'2026-11-21','d1_databases':[{'binding':'JOURNEY_DB','database_name':'open-reader-journey','database_id':dbid}]}),encoding='utf-8')
-        args=['d1','execute','JOURNEY_DB','--remote','--config',str(cfg),'--json','--yes']
-        schema='CREATE TABLE IF NOT EXISTS comic_artwork_v1 (slug TEXT PRIMARY KEY, jpeg TEXT NOT NULL, revision TEXT NOT NULL);'
-        _d1_results(engine.npx_wrangler(args+['--command',schema],check=False))
-        # All interpolated values have restricted alphabets (slug, base64, hex).
-        sql=(f"INSERT INTO comic_artwork_v1(slug,jpeg,revision) VALUES('{slug}','{encoded}','{digest}') "
-             "ON CONFLICT(slug) DO UPDATE SET jpeg=excluded.jpeg,revision=excluded.revision WHERE comic_artwork_v1.jpeg<>excluded.jpeg OR comic_artwork_v1.revision<>excluded.revision;")
-        if len(sql.encode())>95000:raise RuntimeError('Artwork SQL exceeds conservative statement budget')
-        sql_file=folder/'cover.sql';sql_file.write_text(sql,encoding='utf-8')
-        _write_cover_and_verify(engine,args,sql_file,slug,encoded,digest)
-    cover.parent.mkdir(parents=True,exist_ok=True);tmp=cover.with_suffix('.tmp');tmp.write_bytes(jpeg);os.replace(tmp,cover)
-    engine.atomic_json(marker,{'slug':slug,'database_id':dbid,'url':_THUMBNAIL,'sha256':digest})
-    engine.event('BLOGGER_HOMEPAGE_COVER_VERIFIED',slug=slug,volume=_NUMBER,bytes=len(jpeg))
-    print(f'BLOGGER_HOMEPAGE_COVER_VERIFIED slug={slug} volume={_NUMBER} route=/api/comic-artwork/{slug}',flush=True)
-
-
-def after_chapter_visit(page,page_url):
-    if not _same_post(page_url):raise RuntimeError('Wrong volume before acquisition')
-    count=_quiet(page,lambda raw,url:len(_slots(BeautifulSoup(raw,'html.parser'),url)))
-    print(f'BLOGGER_NATIVE_IMAGE_CATALOG volume={_NUMBER} images={count}',flush=True)
-    if '--authorized' in sys.argv:
-        from reusable import engine
-        _save_cover(engine)
-
-# Optional explicit repair for a published volume with a missing/edited cover.
-# No rearchive or redeploy. Run as module with selected queue key and --authorized.
-if __name__=='__main__':
-    if sys.argv[1:]!=['--repair-cover','--authorized'] or not os.environ.get('COMIC_ARCHIVER_QUEUE_ITEM'):
-        raise SystemExit('Set COMIC_ARCHIVER_QUEUE_ITEM and run python -m site_specific.site_adapter --repair-cover --authorized')
-    from reusable import engine
-    engine.DATA=engine.ROOT/'.archiver_state'/'sites'/engine.safe_slug(SOURCE_NAME)
-    marker=engine.DATA/'homepage-cover-receipt.json'
-    if marker.exists():marker.unlink()
-    _save_cover(engine)
+# Identical script and reader scope for all four queue children. No source
+# title or chapter count is hardcoded in the plan; wrapper/counter identity
+# is separately proven by Python before any image transfer.
+CHAPTER_DOWNLOAD_JS=r"""(() => {
+ const url=document.querySelector('link[rel="canonical"]')?.href||location.href;
+ const empty=()=>({url,items:[],loaded:0,total:0});
+ if(!/^https:\/\/toonz\.to\/manhwa\/(where-tangents-meet|spirit-fingers|dead-days|super-secret)\/chapter\/\d+(?:\.\d+)?$/.test(url)) return empty();
+ const roots=document.querySelectorAll('main div.fixed.inset-0.overflow-y-auto.bg-black');
+ if(roots.length!==1) return empty();
+ const root=roots[0], wrappers=[...root.querySelectorAll('[data-page-index]')];
+ let total=0,strip=wrappers.length>0;
+ if(strip){
+   if(wrappers.some((w,i)=>w.getAttribute('data-page-index')!==String(i))) return empty();
+   total=wrappers.length;
+ } else {
+   const counters=new Set([...root.querySelectorAll('span.tabular-nums')].map(el=>el.textContent.trim().match(/^(\d+)\s*\/\s*(\d+)$/)).filter(Boolean).map(m=>Number(m[1])+'/'+Number(m[2])));
+   if(counters.size!==1) return empty();
+   const [cur,count]=[...counters][0].split('/').map(Number);
+   if(!Number.isInteger(cur)||cur<1||cur>count) return empty();
+   total=count;
+ }
+ if(!Number.isInteger(total)||total<1||total>2000) return empty();
+ const items=Array.from({length:total},(_,i)=>{const key=String(i+1);return {key,order:i+1,url:url+'#reader-page-'+key,filename:key.padStart(4,'0')+'.png',selector:strip?'[data-page-index="'+i+'"] > img[data-dimmable]':'img[data-dimmable][alt="Page '+key+'"]'};});
+ const loaded=items.filter(x=>{const im=root.querySelector(x.selector);return im?.complete&&im.naturalWidth>0&&im.naturalHeight>0&&!im.currentSrc.startsWith('data:');}).length;
+ return {url,items,loaded,total};
+})()"""

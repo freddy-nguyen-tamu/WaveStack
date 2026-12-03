@@ -14,12 +14,7 @@
   ],
   "host_permissions": [
     "http://127.0.0.1:18765/*",
-    "https://truyentranhonlinekt.blogspot.com/*",
-    "https://blogger.googleusercontent.com/*",
-    "https://1.bp.blogspot.com/*",
-    "https://2.bp.blogspot.com/*",
-    "https://3.bp.blogspot.com/*",
-    "https://4.bp.blogspot.com/*"
+    "https://toonz.to/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -30,26 +25,10 @@
   "content_scripts": [
     {
       "matches": [
-        "https://truyentranhonlinekt.blogspot.com/2016/01/doremon-tap-2bi-mat-hanh-tinh-mau-tim.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/01/doremon-tap-3pho-tuong-than-khong-lo.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/doremon-tap-4lau-ai-duoi-ay-bien.html*",
-        "https://truyentranhonlinekt.blogspot.com/2018/01/doremon-tap-5nobita-lac-vao-xu-quy.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/doremon-tap-6ten-oc-tai-vu-tru.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/doremon-tap-7cuoc-xam-lang-cua-binh-oan.html*",
-        "https://truyentranhonlinekt.blogspot.com/2018/01/truyen-dai-doremon-tap-8cuoc-phieu-luu.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/1hgczmgpz1baclcbgass16001019.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-10ngoi-sao-cam.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-11nobita-en-xu.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-oremon-tap-12vuong-quoc-tren.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-14bi-mat-me-cung.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-15ba-chang-hiep.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-15lac-vao-gioi.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-17thanh-pho-thu.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-18cuoc-phuu-luu.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-19i-tim-mien-at.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-20truyen-thuyet.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-21du-hanh-en.html*",
-        "https://truyentranhonlinekt.blogspot.com/2016/06/truyen-dai-doremon-tap-22cuoc-chien-o.html*"
+        "https://toonz.to/manhwa/where-tangents-meet/chapter/*",
+        "https://toonz.to/manhwa/spirit-fingers/chapter/*",
+        "https://toonz.to/manhwa/dead-days/chapter/*",
+        "https://toonz.to/manhwa/super-secret/chapter/*"
       ],
       "js": [
         "content.js"

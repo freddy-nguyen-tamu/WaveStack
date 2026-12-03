@@ -1,5 +1,7 @@
 import {logicalAsset,lookupChapter,streamedManifest} from './deployment_partitions.mjs';
 import { fableRoute } from './fable_worker.mjs';
+import { courseArchiveRoute } from './course_archive_worker.mjs';
+import { tributeRoute } from './tribute_worker.mjs';
 import { manualRoute } from './manual_import_worker.mjs';
 import { arcadeRoute } from './arcade_worker.mjs';
 import { journeyRoute, journeyConfigured, archiveJourneyEvents } from './journey_worker.mjs';
@@ -787,6 +789,11 @@ export default {
     // All public routes, including static assets and image streams, require the
     // same site session. Credentials never enter any public file or JS bundle.
     if(!await validSession(req,env))return unauthenticated(req);
+    const courseArchive=await courseArchiveRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
+    if(courseArchive)return renewIfNeeded(req,env,courseArchive);
+    // Tribute uses the same authenticated session; its repository is separate.
+    const tribute=await tributeRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
+    if(tribute)return renewIfNeeded(req,env,tribute);
     const cover=await comicArtworkRoute(req,env);
     if(cover)return renewIfNeeded(req,env,cover);
     if(path==='/registry.json' && (req.method==='GET'||req.method==='HEAD'))return registryResponse(req,env);

@@ -520,6 +520,10 @@ def _reader_hash(root):
     files.update(arcade_hash_inputs(root, sha))
     from .open_reader_fable import hash_inputs as fable_hash_inputs
     files.update(fable_hash_inputs(root))
+    from .open_reader_courses import hash_inputs as courses_hash_inputs
+    files.update(courses_hash_inputs(root))
+    from .open_reader_tribute import hash_inputs as tribute_hash_inputs
+    files.update(tribute_hash_inputs(root))
     return sha(canonical(files))
 
 
@@ -1239,6 +1243,10 @@ def stage_worker_assets(root, registry, stage, *, partial_records=None):
     stage_arcade(root, stage)
     from .open_reader_fable import stage_assets as stage_fable
     stage_fable(root, stage)
+    from .open_reader_courses import stage_assets as stage_courses
+    stage_courses(root, stage)
+    from .open_reader_tribute import stage_assets as stage_tribute
+    stage_tribute(root, stage)
     partitions.stage_metadata(stage)
     _validate_worker_asset_sizes(stage)
     return payload
