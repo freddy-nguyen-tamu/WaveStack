@@ -1,4 +1,4 @@
-import {providerFetch,retryAfter} from './provider_retry.mjs';
+import {providerFetch,retryAfter,providerBudget} from './provider_retry.mjs';
 // Dedicated authenticated GitHub storage; all visibility modes currently private.
 const REPO='open-reader-tierlists', SCHEMA='open-reader-tierlists-v1', MAX_META=900*1024, MAX_BOARD=4*1024*1024, META_PART=512*1024, PACK=12*1024*1024;
 const ID=/^[a-f0-9]{64}$/, BID=/^[a-f0-9-]{36}$/, GIT=/^[a-f0-9]{40}$/;
@@ -10,7 +10,7 @@ const fail=(m,s=400)=>{throw new Fault(m,s)};
 const pathQuote=s=>s.split('/').map(encodeURIComponent).join('/');
 const hash=async b=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b)),x=>x.toString(16).padStart(2,'0')).join('');
 function b64(b){let s=[];for(let i=0;i<b.length;i+=8192)s.push(String.fromCharCode(...b.subarray(i,i+8192)));return btoa(s.join(''));}
-function unpack(f){if(f?.type!=='file'||f.encoding!=='base64'||typeof f.content!=='string'||!Number.isSafeInteger(f.size)||f.size>MAX_META)fail('Invalid stored metadata',502);const b=Uint8Array.from(atob(f.content.replace(/\s/g,'')),x=>x.charCodeAt(0));if(b.length!==f.size)fail('Metadata size mismatch',502);return b;}
+function unpack(f){if(f?.type!=='file'||f.encoding!=='base64'||typeof f.content!=='string'||!Number.isSafeInteger(f.size)||f.size>MAX_META)fail('Invalid stored metadata',502);const b=(Uint8Array.fromBase64?Uint8Array.fromBase64(f.content):Uint8Array.from(atob(f.content.replace(/\s/g,'')),x=>x.charCodeAt(0)));if(b.length!==f.size)fail('Metadata size mismatch',502);return b;}
 function parse(b){try{return JSON.parse(td.decode(b));}catch{fail('Invalid JSON');}}
 let session=null;
 async function remote(env,deps,force=false){
@@ -19,7 +19,7 @@ async function remote(env,deps,force=false){
  if(force||session?.key!==key||session.expires<Date.now()+120000){const t=await deps.mintGithubToken(env,{repositories:[REPO],permissions:{contents:'write'}});if(t.permissions?.contents!=='write'||t.repositories?.length!==1||t.repositories[0].name!==REPO||Object.entries(t.permissions).some(([k,v])=>!['contents','metadata'].includes(k)&&v!=='none')||!Number.isFinite(Date.parse(t.expires_at)))fail('GitHub App needs Contents read/write for the private tier list repository',503);session={key,token:t.token,expires:Date.parse(t.expires_at),id:t.repositories[0].id};}
  const credential=session,base=`https://api.github.com/repos/${owner}/${REPO}`;
  async function request(method,path,body,raw=false,optional=false){
-  const r=await providerFetch(base+path,{method,headers:{Authorization:'Bearer '+credential.token,Accept:raw?'application/vnd.github.raw+json':'application/vnd.github+json','User-Agent':'open-reader-tierlists','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+  const r=await (deps.providerFetch||providerFetch)(base+path,{method,headers:{Authorization:'Bearer '+credential.token,Accept:raw?'application/vnd.github.raw+json':'application/vnd.github+json','User-Agent':'open-reader-tierlists','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
   if(r.ok)return raw?r:r.json();if(optional&&r.status===404)return null;
   if([401,403,404].includes(r.status)&&!optional)session=null;
   if(r.status===429||r.status===403&&(r.headers.has('Retry-After')||r.headers.get('X-RateLimit-Remaining')==='0'))throw new Fault('GitHub rate limited',429,{'Retry-After':String(retryAfter(r))});
@@ -58,8 +58,8 @@ async function putImmutable(store,path,bytes){const old=await store.meta(path,tr
 async function writeBoardBytes(store,path,bytes){if(bytes.length<=MAX_META){await putImmutable(store,path,bytes);return;}const parts=[];for(let i=0;i<bytes.length;i+=META_PART){const b=bytes.subarray(i,i+META_PART),sha=await hash(b);await putImmutable(store,path+'.parts/'+String(parts.length).padStart(3,'0')+'-'+sha+'.bin',b);parts.push({sha,size:b.length});}await putImmutable(store,path,te.encode(JSON.stringify({format:'tier-board-parts-v1',size:bytes.length,sha:await hash(bytes),parts})));}
 
 let packCache=new Map(),cacheBytes=0;
-async function getPack(store,sha){const key=store.credential.key+':'+sha,hit=packCache.get(key);if(hit&&hit.until>Date.now())return hit.bytes;if(hit){cacheBytes-=hit.bytes.length;packCache.delete(key);}const r=await store.raw(partPath(sha));const n=Number(r.headers.get('Content-Length'));if(n>PACK)fail('Pack exceeds budget',502);const bytes=new Uint8Array(await r.arrayBuffer());if(bytes.length>PACK||await hash(bytes)!==sha)fail('Pack integrity mismatch',502);while(cacheBytes+bytes.length>24*1024*1024&&packCache.size){const k=packCache.keys().next().value;cacheBytes-=packCache.get(k).bytes.length;packCache.delete(k);}packCache.set(key,{bytes,until:Date.now()+60000});cacheBytes+=bytes.length;return bytes;}
-export async function tierListRoute(req,env,deps){const u=new URL(req.url),p=u.pathname;if(p!=='/api/tierlists'&&!p.startsWith('/api/tierlists/'))return null;try{
+async function getPack(store,sha){const key=store.credential.key+':'+sha,hit=packCache.get(key);if(hit&&hit.until>Date.now())return hit.bytes;if(hit){cacheBytes-=hit.bytes.length;packCache.delete(key);}const r=await store.raw(partPath(sha));const n=Number(r.headers.get('Content-Length'));if(n>PACK)fail('Pack exceeds budget',502);const bytes=new Uint8Array(await r.arrayBuffer());if(bytes.length>PACK||await hash(bytes)!==sha)fail('Pack integrity mismatch',502);while(cacheBytes+bytes.length>12*1024*1024&&packCache.size){const k=packCache.keys().next().value;cacheBytes-=packCache.get(k).bytes.length;packCache.delete(k);}packCache.set(key,{bytes,until:Date.now()+60000});cacheBytes+=bytes.length;return bytes;}
+export async function tierListRoute(req,env,deps){const u=new URL(req.url),p=u.pathname;if(p!=='/api/tierlists'&&!p.startsWith('/api/tierlists/'))return null;try{deps={...deps,providerFetch:providerBudget().fetch};
  if(!['GET','HEAD','POST','PUT','DELETE'].includes(req.method))fail('Method not allowed',405);if(!['GET','HEAD'].includes(req.method)&&req.headers.get('Origin')!==u.origin)fail('Same origin required',403);
  const store=await remote(env,deps);
  if(p==='/api/tierlists/token'&&req.method==='POST')return json({owner:store.owner,repo:REPO,branch:store.branch,token:store.credential.token,expires_at:new Date(store.credential.expires).toISOString()});

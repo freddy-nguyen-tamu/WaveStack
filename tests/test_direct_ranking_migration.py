@@ -52,7 +52,7 @@ class Test(unittest.TestCase):
         b=FakeBrowser();g=Git([board({'url':R[0]})])
         with tempfile.TemporaryDirectory() as d,patch.object(l,'STATE',Path(d)),patch.object(m,'build_board',board):
             self.assertEqual(l.migrate(b,g,profile([R[0]])),0)
-            self.assertEqual(g.boards[0]['id'],m.uid(R[0]+':direct-ranking-v2'))
+            self.assertEqual(g.boards,[]);self.assertEqual(b.ranks,[])
     def test_no_template_navigation(self):
         b=l.Browser(SimpleNamespace(bridge=None,pages=[SimpleNamespace(url=P)]))
         with self.assertRaises(RuntimeError):b.goto(T)

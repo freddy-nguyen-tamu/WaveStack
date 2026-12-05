@@ -11,15 +11,24 @@ def stage_assets(root,stage):
     css=(root/'reusable/route_loading.css').read_text(encoding='utf-8')
     block='<style id="or-route-loading-css">'+css+'</style><script id="or-route-loading-script">'+js+'</script>'
     readers=[*stage.glob('comics/*'),stage/'manual-reader-template']
-    native=[stage/p for p in ('index.html','tiers/index.html','tribute/index.html','courses/index.html','fable/index.html','add-comic/index.html','games/index.html','arcade/index.html','your-journey/index.html','privacy/index.html')]
+    native=[stage/p for p in ('index.html','tiers/index.html','tan/index.html','tribute/index.html','courses/index.html','fable/index.html','add-comic/index.html','games/index.html','arcade/index.html','your-journey/index.html','privacy/index.html')]
     native += list(stage.glob('arcade/*/index.html'))
     for folder in readers:
-        native.extend(folder/p for p in ('index.html','overview/index.html','settings.html'))
+        native.extend(folder/p for p in ('overview/index.html','settings.html'))
+        # Reader pages own their loading UI. Also clean old staged copies when
+        # this hook is called on an already generated directory.
+        reader=folder/'index.html'
+        if reader.is_file():
+            original=reader.read_text(encoding='utf-8')
+            cleaned=re.sub(r'<style id="or-route-loading-css">.*?</style><script id="or-route-loading-script">.*?</script>', '', original, flags=re.S)
+            if cleaned!=original:reader.write_text(cleaned,encoding='utf-8')
     count=0
     for path in native:
         if not path.is_file():continue
         text=path.read_text(encoding='utf-8')
-        if 'id="or-route-loading-script"' in text:continue
+        if 'id="or-route-loading-script"' in text:
+            text=re.sub(r'<style id="or-route-loading-css">.*?</style><script id="or-route-loading-script">.*?</script>',lambda _:block,text,count=1,flags=re.S)
+            path.write_text(text,encoding='utf-8');continue
         head=re.search(r'<head\b[^>]*>',text,re.I)
         if not head:raise RuntimeError('Missing native route head: '+str(path))
         charset=re.match(r'\s*<meta\s+charset=[^>]+>',text[head.end():],re.I)
@@ -54,9 +63,14 @@ def stage_assets(root,stage):
     # Existing confirmation, checkpoint, and page-turn handlers keep control.
     scripts=[stage/'comic-landing.js',stage/'manual-import.js',stage/'arcade/arcade.js',stage/'arcade-parent-back.js',stage/'tribute/app.js',stage/'manual-overview.js',stage/'your-journey/index.html',stage/'fable/index.html']
     for folder in readers:
-        rel=(folder/'app.js').relative_to(stage)
-        edit(rel,"render().catch(err=>{console.error('Reader initialization error:',err);settings.auto=false;write();});", "window.ORNavigation.run(()=>render(),'Comic chapter').catch(err=>{console.error('Reader initialization error:',err);settings.auto=false;write();const p=document.createElement('p');p.textContent='Could not load chapter: '+err.message;document.getElementById('pages')?.append(p);});")
-        scripts.append(folder/'app.js')
+        # Do not wrap reader render() or reader navigation. Restore any older
+        # staged wrapper without touching the reader's own loader/error UI.
+        path=folder/'app.js'
+        if path.is_file():
+            original=path.read_text(encoding='utf-8')
+            cleaned=original.replace("window.ORNavigation.run(()=>render(),'Comic chapter').catch(err=>{console.error('Reader initialization error:',err);settings.auto=false;write();const p=document.createElement('p');p.textContent='Could not load chapter: '+err.message;document.getElementById('pages')?.append(p);});", "render().catch(err=>{console.error('Reader initialization error:',err);settings.auto=false;write();});")
+            cleaned=re.sub(r'window\.ORNavigation\.(assign|replace)\(',r'location.\1(',cleaned)
+            if cleaned!=original:path.write_text(cleaned,encoding='utf-8')
     # Only these known native files contain direct location.assign calls.
     for path in scripts:
         if not path.is_file():continue

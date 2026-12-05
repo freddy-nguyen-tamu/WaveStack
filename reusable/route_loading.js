@@ -18,7 +18,9 @@
  function run(task,label){const end=begin(label);return Promise.resolve().then(task).finally(end);}
  function stopLeaving(){if(leaving){const end=leaving;leaving=null;end();}}
  function depart(){stopLeaving();const end=begin('Document navigation');leaving=end;return end;}
- function route(value){try{const u=new URL(value,location.href);if(u.origin!==location.origin||!/^https?:$/.test(u.protocol))return null;if(u.pathname===location.pathname&&u.search===location.search&&u.hash)return null;if(/\.(?:png|jpe?g|gif|webp|avif|svg|ico|pdf|zip|bin|swf|chd|js|mjs|css|json|mp[34]|wav|woff2?|part)$/i.test(u.pathname))return null;return u;}catch{return null;}}
+ // Chapter reader documents have their own loader; never cover it from a referring page.
+ function isChapterReader(path){return /^\/comics\/[^/]+(?:\/(?:index\.html)?)?$/i.test(path)||/^\/manual-reader-template(?:\/(?:index\.html)?)?$/i.test(path);}
+ function route(value){try{const u=new URL(value,location.href);if(isChapterReader(u.pathname))return null;if(u.origin!==location.origin||!/^https?:$/.test(u.protocol))return null;if(u.pathname===location.pathname&&u.search===location.search&&u.hash)return null;if(/\.(?:png|jpe?g|gif|webp|avif|svg|ico|pdf|zip|bin|swf|chd|js|mjs|css|json|mp[34]|wav|woff2?|part)$/i.test(u.pathname))return null;return u;}catch{return null;}}
  function assign(value){if(route(value))depart();try{location.assign(value);}catch(e){stopLeaving();throw e;}}
  function replace(value){if(route(value))depart();try{location.replace(value);}catch(e){stopLeaving();throw e;}}
  window.ORNavigation={begin,run,assign,replace};

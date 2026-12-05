@@ -1,5 +1,4 @@
-import {providerFetch} from './provider_retry.mjs';
-// OPEN_READER_QUEUED_UX_V2
+import {providerBudget} from './provider_retry.mjs';
 /* Tribute: private, dedicated GitHub repository. No database or browser token.
  * Every mutation is a non-force Git ref update of one tree: index, profile and
  * image changes are visible together. Concurrent writes never overwrite silently.
@@ -44,7 +43,7 @@ async function remote(env,deps){
  const credential=session;
  const base='https://api.github.com/repos/'+owner+'/'+REPO;
  const call=async(method,path,data,allow404=false)=>{
-   let r;try{r=await providerFetch(base+path,{method,headers:{Authorization:'Bearer '+credential.token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'open-reader-tribute',...(data?{'Content-Type':'application/json'}:{})},...(data?{body:JSON.stringify(data)}:{}),signal:AbortSignal.timeout(25000)});}catch{fail('GitHub connection failed; refresh before retrying',503);}
+   let r;try{r=await deps.providerFetch(base+path,{method,headers:{Authorization:'Bearer '+credential.token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'open-reader-tribute',...(data?{'Content-Type':'application/json'}:{})},...(data?{body:JSON.stringify(data)}:{}),signal:AbortSignal.timeout(25000)});}catch(e){if(e.status===413)throw new Fault(e.message,413);fail('GitHub connection failed; refresh before retrying',503);}
    if(r.ok)return r.json();if(allow404&&r.status===404)return null;
    const retry=r.headers.get('Retry-After'),remaining=r.headers.get('X-RateLimit-Remaining');
    if(r.status===429||r.status===403&&(retry||remaining==='0')){const seconds=Math.max(60,Number(retry)||0,(Number(r.headers.get('X-RateLimit-Reset'))||0)-Math.floor(Date.now()/1000));throw new Fault('GitHub is rate limiting requests. Please try again later.',429,{'Retry-After':String(seconds)});}
@@ -82,11 +81,11 @@ async function editProfile(body,previous,id){
  if(!Array.isArray(body.images)||body.images.length>MAX_EXTRA)fail('At most 12 extra images per profile');
  const avatar=body.avatar==null?null:await image(body.avatar), images=[];
  for(const x of body.images)images.push(await image(x));
- const now=new Date().toISOString();return {p:{schema:SCHEMA,id,revision:validId(body.operationId)?body.operationId:crypto.randomUUID(),name,body:content,avatar,images,createdAt:previous?.createdAt||now,updatedAt:now},additions};
+ const now=new Date().toISOString();return {p:{schema:SCHEMA,id,revision:crypto.randomUUID(),name,body:content,avatar,images,createdAt:previous?.createdAt||now,updatedAt:now},additions};
 }
 export async function tributeRoute(req,env,deps){
  const path=new URL(req.url).pathname;if(path!=='/api/tribute'&&!path.startsWith('/api/tribute/'))return null;
- try{
+ try{deps={...deps,providerFetch:providerBudget().fetch};
    const method=req.method;if(!['GET','POST','PUT','DELETE'].includes(method))fail('Method not allowed',405);
    if(method!=='GET'&&req.headers.get('Origin')!==new URL(req.url).origin)fail('Same-origin request required',403);
    // Worker entrypoint checks the existing site-wide signed session first.
@@ -103,18 +102,13 @@ export async function tributeRoute(req,env,deps){
      const bytes=await store.read(imagePath(id,key),ref,MAX_IMAGE,true);if(!bytes)fail('Image not found',404);const format=kind(bytes);if(!format||await hash(bytes)+'.'+format[0]!==key)fail('Stored image integrity check failed',502);
      return new Response(bytes,{headers:{'Content-Type':format[1],'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'",'Cross-Origin-Resource-Policy':'same-origin'}});
    }
-   const body=await payload(req,deps), existingId=id||(validId(body.clientId)?body.clientId:null), exists=existingId&&index.profiles.some(x=>x.id===existingId);
-   if(method==='DELETE'&&!exists&&validId(body.operationId))return json({ok:true});
-   const previous=exists?await loadProfile(store,ref,existingId,index):null;
-   if(previous&&validId(body.operationId)&&previous.revision===body.operationId)return json({profile:previous});
-   if(method==='POST'&&previous)fail('Profile ID already exists',409);
-   if(id&&!previous)fail('Profile not found',404);
+   const body=await payload(req,deps), previous=id?await loadProfile(store,ref,id,index):null;
    if(previous&&body.revision!==previous.revision)fail('This profile has changed. Reload it before editing or deleting.',409);
    const changes=new Map();let p=null;
    if(method==='DELETE'){
      index.profiles=index.profiles.filter(x=>x.id!==id);changes.set(profilePath(id),null);for(const k of filesOf(previous))changes.set(imagePath(id,k),null);
    }else{
-     const ident=existingId||crypto.randomUUID();const edit=await editProfile(body,previous,ident);p=edit.p;
+     const ident=id||crypto.randomUUID();const edit=await editProfile(body,previous,ident);p=edit.p;
      const newFiles=filesOf(p);for(const k of filesOf(previous))if(!newFiles.has(k))changes.set(imagePath(ident,k),null);
      for(const [k,bytes] of edit.additions)changes.set(imagePath(ident,k),bytes);
      changes.set(profilePath(ident),enc.encode(JSON.stringify(p)));

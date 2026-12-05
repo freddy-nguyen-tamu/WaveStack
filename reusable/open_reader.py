@@ -520,6 +520,8 @@ def _reader_hash(root):
     files.update(arcade_hash_inputs(root, sha))
     from .open_reader_fable import hash_inputs as fable_hash_inputs
     files.update(fable_hash_inputs(root))
+    from .open_reader_tan import hash_inputs as tan_hash_inputs
+    files.update(tan_hash_inputs(root))
     from .open_reader_tierlists import hash_inputs as tierlists_hash_inputs
     files.update(tierlists_hash_inputs(root))
     from .open_reader_courses import hash_inputs as courses_hash_inputs
@@ -1245,6 +1247,8 @@ def stage_worker_assets(root, registry, stage, *, partial_records=None):
     stage_arcade(root, stage)
     from .open_reader_fable import stage_assets as stage_fable
     stage_fable(root, stage)
+    from .open_reader_tan import stage_assets as stage_tan
+    stage_tan(root, stage)
     from .open_reader_tierlists import stage_assets as stage_tierlists
     stage_tierlists(root, stage)
     from .open_reader_courses import stage_assets as stage_courses

@@ -40,18 +40,17 @@
 .tl-main #restore-controls:hover{background:var(--or-navigation,#232f3e)}
 .sorting-focus .tl-main{max-width:none;padding:8px 8px 0;min-height:100dvh}
 .sorting-focus #board{margin-right:0}
-.sorting-focus .tl-row-actions,.sorting-focus .tl-label input[type=color]{display:none}
+/* Start collapses chrome only. Row editing remains available. */
 .sorting-focus #bank{margin-top:8px}.sorting-focus #bank.pinned{max-height:30dvh;overscroll-behavior:contain}
 .sorting-focus #bankitems:empty{min-height:30px}
 @media(max-width:700px){.tl-main #start-sort{padding:8px 16px;font-size:15px;min-height:38px}.sorting-focus .tl-main{padding:6px 5px 0}.sorting-focus #board{margin-right:0}.tl-main #restore-controls{right:5px;top:5px;width:32px;height:32px}}
 
-/* The only fixed chrome in sorting mode: parent Back, home icon, restore. */
+/* Compact sorting controls: parent Back, home icon, add images, editable title, restore. */
 .tl-main #focus-navigation{position:fixed;inset:0 0 auto;z-index:30;display:flex;align-items:center;gap:7px;height:45px;padding:5px 8px;background:var(--or-canvas,#eaeded);box-shadow:0 1px 4px #13192115}
 .tl-main #focus-back{height:34px;padding:5px 12px;background:var(--or-paper,#fff);font-size:14px}
 .tl-main #focus-home{display:grid;place-items:center;width:34px;height:34px;border-radius:5px;background:var(--or-header,#131921);text-decoration:none}
 .tl-main #restore-controls{position:static;margin-left:auto;flex:none}
 .sorting-focus .tl-main{padding-top:51px}
-.sorting-focus #migration,.sorting-focus #preview{display:none!important}
 .sorting-focus #bank{scroll-margin-top:50px}
 @media(max-width:700px){.sorting-focus .tl-main{padding-top:51px}}
 
@@ -69,3 +68,73 @@ body .tl-drag-mirror img{display:block;width:100%;height:100%;pointer-events:non
 /* Use the shared favicon, never the older decorative book pseudo-icon. */
 .tl-brand::before{content:none;display:none}
 .tierlists-page:has(#editor[hidden]) .tl-nav:has(#status:empty){display:none}
+
+.tl-main #focus-addimages{flex:none;height:34px;padding:5px 10px;white-space:nowrap;font-size:14px}
+
+.tl-main #focus-title{flex:1 1 200px;min-width:0;width:0;max-width:640px;height:34px;padding:5px 8px;font-size:15px;font-weight:600}.tl-main #focus-home,.tl-main #focus-back{flex:none}
+@media(max-width:480px){.tl-main #focus-navigation{gap:4px;padding:5px}.tl-main #focus-addimages,.tl-main #focus-back{font-size:12px;padding:4px 6px}.tl-main #focus-title{font-size:14px;padding:4px}.tl-main #focus-home{width:30px}.tl-main #restore-controls{width:30px}}
+
+/* Transparent unsorted bank in either pin state: only tiles and the pin remain visible.
+   Preserve the empty drop target and sticky scrolling behavior. */
+.tierlists-page #bank,.tierlists-page #bank.pinned{background:transparent;border:0;box-shadow:none;border-radius:0;padding:0}
+.tierlists-page #bank .tl-bank-head,.tierlists-page #bank.pinned .tl-bank-head{background:transparent;border:0;box-shadow:none;margin-bottom:2px}
+.tierlists-page #bank #pinbank,.tierlists-page #bank #pinbank[aria-pressed="true"],.tierlists-page #bank #pinbank[aria-pressed="false"]{background:transparent;border:0;box-shadow:none;color:#565959}
+.tierlists-page #bank #pinbank[aria-pressed="true"]{color:#b76b00}
+.tierlists-page #bank #pinbank svg{filter:drop-shadow(0 0 1px #fff)}
+.tierlists-page #bank #pinbank:focus-visible{outline:2px solid #ff9900;outline-offset:1px}
+.tierlists-page #bank #bankitems,.tierlists-page #bank #bankitems .tl-tile{background:transparent}
+
+/* Single editor navigation. The catalogue retains its native header. */
+.tier-editor-open #top-chrome{display:none}
+.tier-editor-open .tl-main{max-width:none;padding:0 8px 52px;min-height:100dvh}
+.tierlists-page .tl-main #focus-navigation{position:sticky;top:0;inset:auto;top:0;z-index:30;display:grid;grid-template-rows:auto auto;gap:0;width:100%;height:auto;padding:0;background:transparent;box-shadow:none;margin:0 0 8px}
+#editor-nav-panel{display:grid;grid-template-rows:1fr;min-height:0;overflow:hidden;background:var(--or-canvas,#eaeded);transition:grid-template-rows .28s cubic-bezier(.25,.8,.25,1),opacity .24s,transform .28s cubic-bezier(.25,.8,.25,1);transform-origin:top;opacity:1}
+#editor-nav-panel{grid-template-rows:1fr auto}
+#editor-nav-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:7px 4px 4px;min-height:0;overflow:hidden}
+.tl-main #editor-nav-row>button,.tl-main #editor-nav-row>.tl-back{flex:none;padding:7px 10px;min-height:34px;font-size:13px;white-space:nowrap}
+.tl-main #editor-nav-row #title{flex:1 1 160px;max-width:480px;min-width:120px;height:34px;font-weight:650;padding:5px 8px}
+#editor-status{font-size:13px;color:var(--tl-error);padding:0 4px;overflow-wrap:anywhere;min-height:0;overflow:hidden}
+#editor-status:empty{display:none}
+.tl-main #collapse-nav{display:grid;place-items:center;justify-self:start;margin-left:calc(75% - 22px);position:relative;width:44px;height:22px;padding:0;background:var(--or-header,#131921);color:var(--or-accent-soft,#febd69);border:1px solid var(--or-header,#131921);border-radius:0 0 7px 7px;box-shadow:0 2px 5px #13192120;z-index:1}
+#collapse-nav svg{transition:transform .28s ease}
+#focus-navigation.nav-collapsed #editor-nav-panel{grid-template-rows:0fr 0fr;opacity:0;transform:translateY(-18px);pointer-events:none}
+#focus-navigation.nav-collapsed #editor-nav-row{padding-block:0}
+#editor-nav-row{transition:padding .28s cubic-bezier(.25,.8,.25,1)}
+#focus-navigation.nav-collapsed #collapse-nav svg{transform:rotate(180deg)}
+#focus-navigation.tl-no-transition *,#focus-navigation.tl-no-transition #editor-nav-panel{transition:none!important}
+.tl-main #editor-nav-row #delete{color:var(--tl-error)}
+.tl-main dialog h2{color:var(--or-ink,#0f1111)}
+.tl-main dialog .tl-modal-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
+.tl-main dialog .tl-modal-actions button{width:auto;max-width:none}
+.tl-main #thumbnail-preview{display:grid;place-items:center;min-height:140px;margin-top:12px;background:var(--tl-soft);border:1px solid var(--tl-line);border-radius:6px}
+#current-thumbnail{display:block;max-width:100%;max-height:45dvh;object-fit:contain}
+#thumbnail-status{font-size:13px;margin-bottom:0;color:var(--tl-error)}#thumbnail-status:empty{display:none}
+.tl-main #metadata-dialog{width:min(630px,calc(100vw - 24px));margin:16px 16px auto auto;max-height:calc(100dvh - 32px)}
+#metadata-dialog::backdrop{background:#13192125}
+.tl-main #metadata-dialog .tl-options-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:16px}
+.tl-main #metadata-dialog label{display:grid;gap:5px;align-content:start;min-width:0;font-weight:600;font-size:13px}
+.tl-main #metadata-dialog :is(input,textarea,select){width:100%;max-width:none;min-width:0;font-weight:400}
+.tl-main #metadata-dialog textarea{min-height:75px;resize:vertical}
+.tl-main #metadata-dialog label:has(#desc){grid-column:1/-1}
+.tl-main #metadata-dialog input[type=color]{height:38px;padding:3px}
+.tl-main #metadata-dialog input[type=range]{padding:0;accent-color:var(--or-accent,#ff9900)}
+.tl-help{font-weight:400;line-height:1.35;color:#565959}
+#size-preview{display:flex;flex-wrap:wrap;gap:2px;align-items:start;background:var(--board,#242424);padding:4px;border-radius:5px;margin-top:12px;max-height:260px;overflow:auto}
+.tl-preview-tile{display:block;overflow:hidden;flex:none;width:var(--tile,80px);height:var(--tile,80px);background:#171717;max-width:100%}
+.tl-preview-tile.portrait{width:calc(var(--tile)*.67)}.tl-preview-tile.landscape{width:calc(var(--tile)*1.63)}.tl-preview-tile.native{width:auto;min-width:36px;max-width:min(100%,calc(var(--tile)*3))}
+.tl-preview-tile img{width:100%;height:100%;display:block;object-fit:var(--fit,cover)}.tl-preview-tile.native img{width:auto;max-width:100%}
+.tl-export-formats{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+.tier-editor-open.presentation #focus-navigation,.tier-editor-open.presentation #bank{display:none!important}
+.tier-editor-open.presentation .tl-tile.selected{outline:none}
+.tier-editor-open.presentation .tl-row-actions,.tier-editor-open.presentation .tl-label input[type=color]{display:none!important}
+.tier-editor-open.presentation #board{pointer-events:none}
+.tier-editor-open.presentation .tl-main{padding:8px 8px 100px}
+#export-confirm{position:fixed;z-index:40;bottom:12px;left:50%;transform:translateX(-50%);display:flex;align-items:center;flex-wrap:wrap;justify-content:center;gap:8px;width:max-content;max-width:calc(100vw - 24px);padding:10px 14px;background:var(--or-paper,#fff);color:var(--or-ink,#0f1111);border:1px solid var(--tl-line);border-radius:8px;box-shadow:0 3px 18px #13192138}
+#export-question{font-weight:650}#export-yes{background:var(--or-accent,#ff9900);border-color:var(--or-accent,#ff9900);color:#131921}#export-status{font-size:13px;color:var(--tl-error);flex-basis:100%;text-align:center}#export-status:empty{display:none}
+@media(max-width:700px){.tier-editor-open .tl-main{padding:0 5px 48px}.tl-main #editor-nav-row{gap:4px}.tl-main #editor-nav-row>button,.tl-main #editor-nav-row>.tl-back{padding:6px 8px;font-size:12px}.tl-main #editor-nav-row #title{flex:1 1 150px;max-width:none}.tl-main #metadata-dialog{margin:auto;max-height:calc(100dvh - 24px)}.tl-main #metadata-dialog .tl-options-grid{gap:9px}.tl-main #focus-navigation{margin-bottom:5px}}
+@media(prefers-reduced-motion:reduce){#editor-nav-panel,#editor-nav-row,#collapse-nav svg{transition:none!important}}
+
+/* TAN_PATCH_TIER_CANVAS_BLACK: only page / navigation canvas; controls unchanged. */
+body.tierlists-page{background:#000}
+.tierlists-page #editor-nav-panel{background:#000}
+.tierlists-page #migration{color:#eee}

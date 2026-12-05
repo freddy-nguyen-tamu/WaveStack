@@ -1,6 +1,8 @@
+import {githubGuardFetch} from './provider_retry.mjs';
 import { providerFetch } from './provider_retry.mjs';
 import {logicalAsset,lookupChapter,streamedManifest} from './deployment_partitions.mjs';
 import { fableRoute } from './fable_worker.mjs';
+import { tanRoute } from './tan_worker.mjs';
 import { tierListRoute } from './tierlist_worker.mjs';
 import { courseArchiveRoute } from './course_archive_worker.mjs';
 import { tributeRoute } from './tribute_worker.mjs';
@@ -288,7 +290,7 @@ async function mintGithubToken(env, scope={}) {
   const input=header+'.'+claims;
   const signed=new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5',key,te.encode(input)));
   const jwt=input+'.'+base64url(signed);
-  const r=await fetch(`https://api.github.com/app/installations/${env.GITHUB_APP_INSTALLATION_ID}/access_tokens`,{
+  const r=await githubGuardFetch(`https://api.github.com/app/installations/${env.GITHUB_APP_INSTALLATION_ID}/access_tokens`,{
     method:'POST',headers:{Accept:'application/vnd.github+json', Authorization:'Bearer '+jwt,
       'X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-streaming'},
     body:JSON.stringify(scope),signal:AbortSignal.timeout(20000)
@@ -312,13 +314,13 @@ export async function browserImportToken(env,repo,marker) {
   const headers={Authorization:'Bearer '+await githubToken(env),Accept:'application/vnd.github+json','Content-Type':'application/json','X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-streaming'};
   const url='https://api.github.com/repos/'+owner+'/'+repo;
   async function checked(r){if(r.ok)return r;const f=await githubFailure(r);const e=Error('GitHub repository operation HTTP '+r.status);e.githubFailure=f;throw e;}
-  let r=await fetch(url,{headers});
+  let r=await githubGuardFetch(url,{headers});
   if(r.status===404){
-    const created=await fetch('https://api.github.com/user/repos',{method:'POST',headers,body:JSON.stringify({name:repo,description:marker,private:true,auto_init:true,has_issues:false,has_projects:false,has_wiki:false})});
+    const created=await githubGuardFetch('https://api.github.com/user/repos',{method:'POST',headers,body:JSON.stringify({name:repo,description:marker,private:true,auto_init:true,has_issues:false,has_projects:false,has_wiki:false})});
     if(![201,422].includes(created.status))await checked(created);
     // Invalidate the pre-creation installation token before using new storage.
     githubInstallation=null;headers.Authorization='Bearer '+await githubToken(env);
-    r=await fetch(url,{headers});
+    r=await githubGuardFetch(url,{headers});
   }
   await checked(r);const info=await r.json();
   if(info.private!==true||info.name!==repo||info.owner?.login?.toLowerCase()!==owner.toLowerCase()||info.description!==marker||!Number.isSafeInteger(info.id))throw Error('Private import repository identity mismatch; refusing browser access');
@@ -334,7 +336,7 @@ export async function journeyArchiveRemote(env){
  const owner=String(env.GITHUB_OWNER||''),repo='open-reader-journey-history';
  if(!/^[A-Za-z0-9-]{1,39}$/.test(owner)||!githubConfigured(env))throw Error('Journey archive GitHub configuration unavailable');
  const root=`https://api.github.com/repos/${owner}/${repo}`;
- const checked=async (url,method='GET',body=null,accept='application/vnd.github+json')=>fetch(url,{method,headers:{Authorization:'Bearer '+await githubToken(env),Accept:accept,'X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-journey',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+ const checked=async (url,method='GET',body=null,accept='application/vnd.github+json')=>githubGuardFetch(url,{method,headers:{Authorization:'Bearer '+await githubToken(env),Accept:accept,'X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-journey',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
  const response=await checked(root);
  if(!response.ok)throw Error('Journey history repository unavailable (HTTP '+response.status+')');
  const info=await response.json();
@@ -412,7 +414,7 @@ async function importVolumeInventory(env,repo,{fresh=false}={}){
   try{const minted=await mintGithubToken(env,{repositories:[repo],permissions:{contents:'read'}});if(minted.permissions?.contents!=='read'||!Array.isArray(minted.repositories)||minted.repositories.length!==1||minted.repositories[0].name!==repo)throw Error('GitHub did not confirm exact repository read scope');token=minted.token;}
   catch(e){if(e.githubFailure?.throttled)return e.githubFailure;return {status:e.githubFailure?.status||403,stage:'App repository-scoped token'};}
   const base=`https://api.github.com/repos/${owner}/${repo}`;
-  const get=url=>fetch(url,{headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-streaming'},signal:AbortSignal.timeout(20000)});
+  const get=url=>githubGuardFetch(url,{headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-streaming'},signal:AbortSignal.timeout(20000)});
   let r=await get(base);if(!r.ok)return {...await githubFailure(r),stage:'repository metadata'};
   const info=await r.json();if(info.private!==true||info.name!==repo||info.owner?.login?.toLowerCase()!==owner.toLowerCase()||!info.default_branch)return {status:409,stage:'private repository identity'};
   r=await get(base+'/git/trees/'+encodeURIComponent(info.default_branch)+'?recursive=1');if(!r.ok)return {...await githubFailure(r),stage:'default branch tree'};
@@ -812,6 +814,8 @@ export default {
       return new Response(req.method==='HEAD'?null:code.body,{status:code.status,headers});
     }
     if(!await validSession(req,env))return unauthenticated(req);
+    const tan=await tanRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
+    if(tan)return renewIfNeeded(req,env,tan);
     const tiers=await tierListRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
     if(tiers)return renewIfNeeded(req,env,tiers);
     const courseArchive=await courseArchiveRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
@@ -824,7 +828,7 @@ export default {
     if(path==='/registry.json' && (req.method==='GET'||req.method==='HEAD'))return registryResponse(req,env);
     const fable=await fableRoute(req,env,{gh,githubFile,privateArchive:async e=>{
       if(!githubConfigured(e)||!/^[A-Za-z0-9-]{1,39}$/.test(String(e.GITHUB_OWNER||'')))return false;
-      const r=await fetch(`https://api.github.com/repos/${e.GITHUB_OWNER}/open-reader`,{headers:{Authorization:'Bearer '+await githubToken(e),Accept:'application/vnd.github+json','User-Agent':'open-reader-fable'}});
+      const r=await githubGuardFetch(`https://api.github.com/repos/${e.GITHUB_OWNER}/open-reader`,{headers:{Authorization:'Bearer '+await githubToken(e),Accept:'application/vnd.github+json','User-Agent':'open-reader-fable'}});
       return r.ok&&(await r.json()).private===true;
     }});
     if(fable)return renewIfNeeded(req,env,fable);

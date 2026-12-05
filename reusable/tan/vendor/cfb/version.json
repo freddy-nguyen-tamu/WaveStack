@@ -1,0 +1,7 @@
+{
+  "version": "1.2.2",
+  "files": {
+    "LICENSE": "279ce5f639ecd1767f96948f9fbe6f0aa8145cb280cf98473fb366eab5e6de26",
+    "dist/cfb.min.js": "c843298014fa8e5b8b5449ebca1bd510091da37a1f04c37555e644f5a4406e35"
+  }
+}

@@ -15,7 +15,42 @@ export function waitSeconds(r,n,now=Date.now()){
  const retry=r.headers.get('Retry-After'),reset=r.headers.get('X-RateLimit-Remaining')==='0'?Number(r.headers.get('X-RateLimit-Reset'))*1000:0;
  return Math.ceil(Math.max(Math.min(3600,60*2**Math.min(n,6)),Number(retry)||0,((retry&&!/^\d+$/.test(retry)?Date.parse(retry)||0:0)-now)/1000,(reset-now)/1000+3));
 }
-export function timedFetch(url,options={},ms=120000){return fetch(url,{...options,signal:AbortSignal.timeout(ms)});}
+/* OPEN_READER_SHARED_UPLOAD_QUOTA_V1: origin-wide budget, persisted in IDB. */
+let quotaDB, fallbackQuota={writes:[],until:0};
+function quotaUpdate(fn){
+ if(typeof indexedDB==='undefined')return Promise.resolve(fn(fallbackQuota));
+ quotaDB??=new Promise((resolve,reject)=>{const r=indexedDB.open('open-reader-provider-quota-v1',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
+ return quotaDB.then(db=>new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'),s=tx.objectStore('state'),get=s.get('github');let result;get.onsuccess=()=>{try{const state=get.result||{writes:[],until:0};result=fn(state);s.put(state,'github');}catch(e){tx.abort();reject(e);}};tx.oncomplete=()=>resolve(result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Quota transaction aborted'));}));
+}
+function quotaRoute(url,method,body){
+ const u=new URL(url,globalThis.location?.href||'https://open-reader.invalid/'),p=u.pathname;
+ if(u.hostname==='api.github.com')return {cost:['GET','HEAD','OPTIONS'].includes(method)?0:1,provider:'github'};
+ if(!/^\/api\/(?:tan(?:\/|$)|tierlists(?:\/|$)|course-archives(?:\/|$)|tribute(?:\/|$)|manual-comics(?:\/|$)|comic-artwork(?:\/|$)|fable\/characters(?:\/|$)|arcade(?:\/|$))/.test(p))return null;
+ const d1=/^\/api\/(?:manual-comics|arcade|fable)(?:\/|$)/.test(p);if(['GET','HEAD','OPTIONS'].includes(method))return {cost:0,provider:'worker',d1};
+ // Reserve conservative costs for server-side metadata commits and provisioning.
+ const cost=/\/token$/.test(p)?(/\/tan\/|\/manual-comics\//.test(p)?7:1):p.startsWith('/api/tribute')?18:p.startsWith('/api/tierlists/')?Math.min(21,2+Math.ceil((typeof body==='string'?body.length:0)/(512*1024))):p.startsWith('/api/tan/')?4:p.startsWith('/api/course-archives')?2:d1?0:4;
+ return {cost,provider:'worker',d1};
+}
+function quotaDelay(state,cost,now,route={provider:'github'}){
+ state.writes=state.writes.filter(t=>t>now-3600000);const until=Math.max(state.until||0,route.provider==='worker'?state.workerUntil||0:0,route.d1?state.d1Until||0:0);if(until>now)return Math.ceil((until-now)/1000);
+ if(!cost)return 0;
+ const recent=state.writes.filter(t=>t>now-60000),hour=state.writes.length;
+ if(hour+cost>450)return Math.max(1,Math.ceil((state.writes[hour+cost-451]+3600000-now)/1000));
+ if(recent.length+cost>60)return Math.max(1,Math.ceil((recent[recent.length+cost-61]+60000-now)/1000));
+ for(let i=0;i<cost;i++)state.writes.push(now);return 0;
+}
+export async function quotaFetch(url,options={},ms=120000){
+ const route=quotaRoute(typeof url==='string'?url:url.url||String(url),(options.method||'GET').toUpperCase(),options.body);
+ if(route){const wait=await quotaUpdate(s=>quotaDelay(s,route.cost,Date.now(),route));if(wait)return new Response(JSON.stringify({error:'Shared upload quota cooldown; verified work retained'}),{status:429,headers:{'Retry-After':String(wait),'Content-Type':'application/json'}});}
+ const r=await fetch(url,{...options,signal:options.signal||AbortSignal.timeout(ms)});
+ if(!route||r.status<400)return r;
+ const text=await r.clone().text().catch(()=>''),daily=dailyQuota(text),limited=r.status===429||r.status===403&&(r.headers.has('Retry-After')||r.headers.get('X-RateLimit-Remaining')==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(text));
+ if(!limited&&!daily)return r;
+ const now=Date.now(),seconds=Math.max(waitSeconds(r,0,now),daily?Math.ceil((86400000-now%86400000)/1000)+5:0);await quotaUpdate(s=>{const key=daily?(route.d1&&/D1|rows read|rows written/i.test(text)?'d1Until':'workerUntil'):'until';s[key]=Math.max(s[key]||0,now+seconds*1000);});
+ const headers=new Headers(r.headers);headers.set('Retry-After',String(seconds));return new Response(r.body,{status:429,headers});
+}
+
+export function timedFetch(url,options={},ms=120000){return quotaFetch(url,options,ms);}
 export function resourceError(status,message){
  const text=String(message||'');
  return status===413||((status===400||status===422||status===500||status===503)&&/payload too large|request entity too large|(?:batch|request|file|body|index|pack).{0,50}(?:too large|exceeds.{0,20}(?:size|byte)|size limit)|too many (?:subrequests|sql variables|bound parameters)|exceeded (?:cpu|memory|resource) limit|worker resource limit|error\s*1102/i.test(text));
