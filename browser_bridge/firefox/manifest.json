@@ -13,7 +13,19 @@
     "storage",
     "webRequest",
     "http://127.0.0.1:18765/*",
-    "https://toonz.to/*"
+    "https://truyentuoitho.com/*",
+    "https://www.dede.city/*",
+    "https://manga18.club/*",
+    "https://toonz.to/*",
+    "https://manhwaread.com/*",
+    "https://www.fightclass3.com/*",
+    "https://mangadex.org/*",
+    "https://img.truyentuoitho.com/*",
+    "https://cdn.manga18.club/*",
+    "https://scans.lastation.us/*",
+    "https://api.mangadex.org/*",
+    "https://uploads.mangadex.org/*",
+    "https://*.mangadex.network/*"
   ],
   "background": {
     "scripts": [
@@ -27,10 +39,14 @@
   "content_scripts": [
     {
       "matches": [
-        "https://toonz.to/manhwa/where-tangents-meet/chapter/*",
-        "https://toonz.to/manhwa/spirit-fingers/chapter/*",
-        "https://toonz.to/manhwa/dead-days/chapter/*",
-        "https://toonz.to/manhwa/super-secret/chapter/*"
+        "https://truyentuoitho.com/manga/shin-cau-be-but-chi/*",
+        "https://www.dede.city/story/ban-cung-lop-dam-dang/*",
+        "https://manga18.club/manhwa/freshman/*",
+        "https://toonz.to/manga/sweat-and-soap/*",
+        "https://toonz.to/manga/sweat-and-soap-3ol8w/*",
+        "https://manhwaread.com/manhwa/partner-roulette/*",
+        "https://www.fightclass3.com/manga/fight-class-3-chapter-*",
+        "https://mangadex.org/chapter/*"
       ],
       "js": [
         "content.js"

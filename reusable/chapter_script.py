@@ -242,6 +242,10 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
     # change across navigation; only stable page identity belongs in checkpoints.
     payload={'url':url,'digest':hashlib.sha256(adapter.CHAPTER_DOWNLOAD_JS.strip().encode()).hexdigest(),
         'reader_selectors':list(adapter.READER_SELECTORS)}
+    identity=getattr(adapter,'ORDERED_DOM_DOCUMENT_IDENTITY','canonical')
+    if identity not in ('canonical','location'):
+        raise RuntimeError('ORDERED_DOM: unsupported document identity policy')
+    if identity!='canonical': payload['document_identity']=identity
     plan=bridge.rpc('script_dom_plan',payload,timeout=40)
     items=_ordered_dom_plan(plan,url,int(config['max_pages_per_chapter']))
     if plan.get('loaded')==0:

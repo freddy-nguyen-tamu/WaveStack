@@ -30,7 +30,30 @@ export async function encryptionRoute(req,env,deps){
    if(!files.some(f=>f.repo===repo))return json({error:'Repository not in verified comic catalog'},403);
    const owner=String(env.GITHUB_OWNER),permission=write?'write':'read';
    if(!/^[A-Za-z0-9-]{1,39}$/.test(owner))throw Error('Invalid GitHub owner');
-   const t=await deps.mintGithubToken(env,{repositories:[repo],permissions:{contents:permission}});
+   // Repository identity v2: one catalog-scoped ID resolver for all imported operations.
+   // Existing permission choice and catalog checks remain unchanged.
+   const imported=/^import-[a-f0-9]{32}$/.test(slug)&&repo!=='open-reader';
+   let expectedId=null;
+   if(imported){
+    // Read-only verification: a cached installation credential can predate a new repository.
+    const lookupMetadata=async refresh=>deps.githubGuardFetch(`https://api.github.com/repos/${owner}/${repo}`,{headers:{Authorization:'Bearer '+await deps.githubToken(env,refresh),Accept:'application/vnd.github+json','User-Agent':'open-reader-encrypt'},signal:AbortSignal.timeout(20000)});
+    let lookup=await lookupMetadata(false),refreshed=false;
+    if(!write&&lookup.status===404){
+     // Refresh once, never recreate a published repository or bypass an access refusal.
+     await lookup.body?.cancel().catch(()=>{});
+     refreshed=true;lookup=await lookupMetadata(true);
+    }
+    if(!lookup.ok){const failure=await deps.githubFailure(lookup);const detail=refreshed&&failure.status===404?'; still unavailable after fresh App authorization; check repository existence, exact owner/name and installation access':'; check GitHub App installation access';const e=Error('Imported repository metadata lookup HTTP '+failure.status+' for '+repo+detail);e.githubFailure=failure;throw e;}
+    const metadata=await lookup.json();
+    if(metadata.private!==true||metadata.archived||metadata.disabled||metadata.name!==repo||metadata.owner?.login?.toLowerCase()!==owner.toLowerCase()||!Number.isSafeInteger(metadata.id)||metadata.id<1||!metadata.default_branch)throw Error('Imported repository identity mismatch; refusing access');
+    expectedId=metadata.id;
+   }
+   const scope=expectedId===null?{repositories:[repo]}:{repository_ids:[expectedId]};
+   let t;
+   try{t=await deps.mintGithubToken(env,{...scope,permissions:{contents:permission}});}catch(e){
+    if(imported&&e.githubFailure?.status===422){const err=Error('GitHub rejected '+permission+' scope for imported repository '+repo+' (HTTP 422); confirm this repository is included in the existing App installation');err.githubFailure=e.githubFailure;throw err;}throw e;
+   }
+   if(expectedId!==null&&t.repositories?.[0]?.id!==expectedId)throw Error('GitHub returned a different repository identity');
    if(typeof t.token!=='string'||!t.token||!Number.isFinite(Date.parse(t.expires_at))||Date.parse(t.expires_at)<=Date.now()+120000||t.repositories?.length!==1||t.repositories[0].name!==repo||!Number.isSafeInteger(t.repositories[0].id)||t.permissions?.contents!==permission||Object.entries(t.permissions||{}).some(([k,v])=>!['contents','metadata'].includes(k)&&v!=='none'))throw Error('GitHub did not confirm repository-scoped access');
    const r=await deps.githubGuardFetch(`https://api.github.com/repos/${owner}/${repo}`,{headers:{Authorization:'Bearer '+t.token,Accept:'application/vnd.github+json','User-Agent':'open-reader-encrypt'}});
    if(!r.ok){const failure=await deps.githubFailure(r);const e=Error('GitHub repository authorization HTTP '+failure.status);e.githubFailure=failure;throw e;}

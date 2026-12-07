@@ -302,8 +302,8 @@ async function mintGithubToken(env, scope={}) {
   if(typeof data.token!=='string' || !data.expires_at)throw new Error('Invalid installation token response');
   return data;
 }
-async function githubToken(env) {
-  if(githubInstallation && githubInstallation.expires>Date.now()+120000)return githubInstallation.value;
+async function githubToken(env, refresh=false) {
+  if(!refresh && githubInstallation && githubInstallation.expires>Date.now()+120000)return githubInstallation.value;
   const data=await mintGithubToken(env);
   githubInstallation={value:data.token,expires:Date.parse(data.expires_at)};
   return githubInstallation.value;
@@ -401,24 +401,50 @@ async function githubFile(env, repo, path, options={}) {
   }
   return {status:200,body};
 }
+// Enumerate only repositories visible to the existing installation, and return
+// identities only for the requested import. Never send this token to a browser.
+const catalogInventoryCache=new Map();
+async function importVolumeNames(env,slug){
+ if(!/^import-[a-f0-9]{32}$/.test(slug))throw Error('Invalid import identity');
+ const owner=String(env.GITHUB_OWNER||'');if(!/^[A-Za-z0-9-]{1,39}$/.test(owner))throw Error('Invalid owner');
+ const key=owner.toLowerCase()+':'+env.GITHUB_APP_ID+':'+env.GITHUB_APP_INSTALLATION_ID;
+ let entry=catalogInventoryCache.get(key);
+ if(!entry||entry.until<=Date.now()){
+  const promise=(async()=>{
+   const token=await githubToken(env,true),all=[];let total=null;
+   for(let page=1;page<=20;page++){
+    const res=await githubGuardFetch('https://api.github.com/installation/repositories?per_page=100&page='+page,{headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','User-Agent':'open-reader-catalog'},signal:AbortSignal.timeout(20000)});
+    if(!res.ok){const failure=await githubFailure(res);const e=Error('Installation inventory HTTP '+failure.status);e.githubFailure=failure;throw e;}
+    const data=await res.json();if(!Array.isArray(data.repositories)||!Number.isSafeInteger(data.total_count)||data.total_count<0||(total!==null&&total!==data.total_count))throw Error('Installation inventory changed during enumeration');
+    total=data.total_count;all.push(...data.repositories);
+    if(all.length===total)return all;
+    if(!data.repositories.length||all.length>total)throw Error('Incomplete installation inventory');
+   }
+   throw Error('Installation inventory exceeds one safe Worker scan; catalog unchanged');
+  })();entry={until:Date.now()+60000,promise};catalogInventoryCache.set(key,entry);promise.catch(()=>{if(catalogInventoryCache.get(key)===entry)catalogInventoryCache.delete(key);});
+ }
+ const all=await entry.promise;
+ return all.filter(x=>x.private===true&&!x.archived&&!x.disabled&&x.owner?.login?.toLowerCase()===owner.toLowerCase()&&new RegExp('^'+slug+'-vol-[0-9]{3,16}$').test(x.name)&&Number.isSafeInteger(x.id)).map(x=>({name:x.name,id:x.id}));
+}
+
 // Read-only, repository-scoped probe. Cache per installation and volume so
 // a failed chapter does not mint a token or enumerate a tree for every panel.
 const importVolumeChecks=new Map();
-async function importVolumeInventory(env,repo,{fresh=false}={}){
+async function importVolumeInventory(env,repo,{fresh=false,repositoryId=null}={}){
  if(!/^import-[a-f0-9]{32}-vol-[0-9]{3,16}$/.test(repo))throw Error('Invalid import volume');
  const owner=String(env.GITHUB_OWNER||'');
  if(!/^[A-Za-z0-9-]{1,39}$/.test(owner))throw Error('Invalid owner');
- const key=owner.toLowerCase()+':'+env.GITHUB_APP_ID+':'+env.GITHUB_APP_INSTALLATION_ID+':'+repo;
+ const key=owner.toLowerCase()+':'+env.GITHUB_APP_ID+':'+env.GITHUB_APP_INSTALLATION_ID+':'+repo+':'+(repositoryId??'name');
  const now=Date.now(), old=importVolumeChecks.get(key);
  if(!fresh&&old&&old.until>now)return old.promise;
  const promise=(async()=>{
   let token;
-  try{const minted=await mintGithubToken(env,{repositories:[repo],permissions:{contents:'read'}});if(minted.permissions?.contents!=='read'||!Array.isArray(minted.repositories)||minted.repositories.length!==1||minted.repositories[0].name!==repo)throw Error('GitHub did not confirm exact repository read scope');token=minted.token;}
+  try{const scope=Number.isSafeInteger(repositoryId)&&repositoryId>0?{repository_ids:[repositoryId]}:{repositories:[repo]};const minted=await mintGithubToken(env,{...scope,permissions:{contents:'read'}});if(minted.permissions?.contents!=='read'||!Array.isArray(minted.repositories)||minted.repositories.length!==1||minted.repositories[0].name!==repo||(repositoryId!==null&&minted.repositories[0].id!==repositoryId))throw Error('GitHub did not confirm exact repository read scope');token=minted.token;}
   catch(e){if(e.githubFailure?.throttled)return e.githubFailure;return {status:e.githubFailure?.status||403,stage:'App repository-scoped token'};}
   const base=`https://api.github.com/repos/${owner}/${repo}`;
   const get=url=>githubGuardFetch(url,{headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-streaming'},signal:AbortSignal.timeout(20000)});
   let r=await get(base);if(!r.ok)return {...await githubFailure(r),stage:'repository metadata'};
-  const info=await r.json();if(info.private!==true||info.name!==repo||info.owner?.login?.toLowerCase()!==owner.toLowerCase()||!info.default_branch)return {status:409,stage:'private repository identity'};
+  const info=await r.json();if(info.private!==true||info.archived||info.disabled||info.name!==repo||info.owner?.login?.toLowerCase()!==owner.toLowerCase()||(repositoryId!==null&&info.id!==repositoryId)||!info.default_branch)return {status:409,stage:'private repository identity'};
   r=await get(base+'/git/trees/'+encodeURIComponent(info.default_branch)+'?recursive=1');if(!r.ok)return {...await githubFailure(r),stage:'default branch tree'};
   const tree=await r.json();if(tree.truncated||!Array.isArray(tree.tree))return {status:409,stage:'incomplete Git tree'};
   const files=new Map(tree.tree.filter(x=>x.type==='blob'&&/^(?:pages\/[a-f0-9]{64}\.(?:png|jpg)|packs\/[a-f0-9]{64}\.bin)$/.test(x.path)&&Number.isSafeInteger(x.size)).map(x=>[x.path,x.size]));
@@ -817,7 +843,7 @@ export default {
       return new Response(req.method==='HEAD'?null:code.body,{status:code.status,headers});
     }
     if(!await validSession(req,env))return unauthenticated(req);
-    const enc=await encryptionRoute(req,env,{logicalAsset,getOverrides,manualEncryptionPlan,githubConfigured,safeOverride,mintGithubToken,githubGuardFetch,githubFailure,boundedBody});
+    const enc=await encryptionRoute(req,env,{logicalAsset,getOverrides,manualEncryptionPlan,githubConfigured,safeOverride,mintGithubToken,githubToken,githubGuardFetch,githubFailure,boundedBody});
     if(enc)return renewIfNeeded(req,env,enc);
     const tan=await tanRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
     if(tan)return renewIfNeeded(req,env,tan);
@@ -839,7 +865,7 @@ export default {
     if(fable)return renewIfNeeded(req,env,fable);
     const arcade=await arcadeRoute(req,env,{githubFile});
     if(arcade)return arcade.headers.has('Set-Cookie')?arcade:renewIfNeeded(req,env,arcade);
-    const manual=await manualRoute(req,env,{gh,githubFile,shaHex,boundedBody,githubConfigured,browserImportToken,importVolumeInventory,ctx});
+    const manual=await manualRoute(req,env,{gh,githubFile,shaHex,boundedBody,githubConfigured,browserImportToken,importVolumeInventory,importVolumeNames,ctx});
     if(manual)return renewIfNeeded(req,env,manual);
     const journey = await journeyRoute(req,env,(r,e)=>validSession(r,e),journeyArchiveRemote);
     if(journey)return renewIfNeeded(req,env,journey);
@@ -869,5 +895,3 @@ export default {
   },
   async scheduled(event,env,_ctx){try{const out=await archiveJourneyEvents(env,journeyArchiveRemote,event?.scheduledTime??Date.now());console.log("JOURNEY_ARCHIVE",out.archived,out.reason);}catch(e){const detail=String(e?.message||e);const safe=/^(?:Journey (?:history|archive)|GitHub App installation rejected credential:)/.test(detail)?detail.slice(0,180):"database or network error";console.error("JOURNEY_ARCHIVE_PAUSED",safe);throw Error("Journey archive paused; unverified events remain in D1");}}
 };
-
-

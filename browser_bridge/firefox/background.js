@@ -963,20 +963,24 @@ function scriptCapabilities() {
 let orderedDomPlan=null;
 async function orderedDomCommand(action,payload,tab) {
   const tabId=state.tabId, expected=canonicalPage(payload.url), target={tabId};
-  if(!expected || !sourceMatches(expected) || new URL(expected).origin!==new URL(tab.url).origin || !(await readyManagedDocument(tab)))
+  const identityMode=action==='script_dom_plan'?(payload.document_identity||'canonical'):(orderedDomPlan?.identityMode||'canonical');
+  if(!['canonical','location'].includes(identityMode)) throw Error('ORDERED_DOM: invalid identity policy');
+  const locationIdentity=identityMode==='location';
+  if(!expected || !sourceMatches(expected) || new URL(expected).origin!==new URL(tab.url).origin || !(await readyManagedDocument(tab,locationIdentity?expected:'')))
     throw Error('ORDERED_DOM: unexpected managed document');
   const checkTab=async()=>{
     const t=await checkedIO(tabsGet(tabId),'ordered DOM tab',5000);
-    if(state?.tabId!==tabId || !(await readyManagedDocument(t)) || !sourceMatches(t.url) ||
+    if(state?.tabId!==tabId || !(await readyManagedDocument(t,locationIdentity?expected:'')) || !sourceMatches(t.url) ||
        new URL(t.url).origin!==new URL(expected).origin || t.pendingUrl)
       throw Error('ORDERED_DOM: managed document changed');
   };
   const checkDocument=async nonce=>{
     await checkTab();
-    const r=await checkedIO(chrome.scripting.executeScript({target,func:(nonce,expected)=>{
-      const c=document.querySelector('link[rel="canonical"]')?.href||location.href;
+    const r=await checkedIO(chrome.scripting.executeScript({target,func:(nonce,expected,locationIdentity)=>{
+      const loc=new URL(location.href); loc.hash='';
+      const c=locationIdentity?loc.href:(document.querySelector('link[rel="canonical"]')?.href||location.href);
       return globalThis.__comicArchiverOrderedDomNonce===nonce && c===expected;
-    },args:[nonce,expected]}),'ordered DOM identity',10000);
+    },args:[nonce,expected,locationIdentity]}),'ordered DOM identity',10000);
     if(r?.[0]?.result!==true) throw Error('ORDERED_DOM: chapter document replaced');
   };
   if(action==='script_dom_plan') {
@@ -1006,9 +1010,47 @@ async function orderedDomCommand(action,payload,tab) {
       seen.add(x.selector);
     }
     await checkDocument(nonce);
-    orderedDomPlan={tabId,expected,nonce,documentId:r?.[0]?.documentId||null,items:plan.items,roots:payload.reader_selectors,token:null};
+    orderedDomPlan={tabId,expected,nonce,identityMode,documentId:r?.[0]?.documentId||null,items:plan.items,roots:payload.reader_selectors,token:null};
     scopedResourceDocument={tabId,expected,mode:"ordered-dom"};
     return plan;
+  }
+  // Optional native reader notice: position its exact scoped container, then
+  // use only an actually displayed close control. Never alter the notice,
+  // timer, cookies, image URLs, access state or affiliate links ourselves.
+  if(action==='script_dom_dismiss') {
+    const plan=orderedDomPlan, ordinal=payload.ordinal;
+    const container=payload.container_selector, control=payload.control_selector;
+    if(!plan||plan.tabId!==tabId||plan.expected!==expected||!Number.isInteger(ordinal)||!plan.items[ordinal-1]||
+       [container,control].some(s=>typeof s!=='string'||!s.length||s.length>512))
+      throw Error('ORDERED_DOM: invalid native notice operation');
+    await checkDocument(plan.nonce);
+    const r=await checkedIO(chrome.scripting.executeScript({target,func:(roots,container,control,nonce,expected,locationIdentity)=>{
+      const loc=new URL(location.href); loc.hash='';
+      const identity=locationIdentity?loc.href:(document.querySelector('link[rel="canonical"]')?.href||location.href);
+      if(identity!==expected||globalThis.__comicArchiverOrderedDomNonce!==nonce)throw Error('Native notice document changed');
+      const matches=[...new Set(roots.flatMap(s=>[...document.querySelectorAll(s)].flatMap(root=>[...root.querySelectorAll(container)])))];
+      if(!matches.length)return {state:'absent'};
+      if(matches.length!==1)throw Error('Ambiguous native notice');
+      const box=matches[0];
+      const inViewport=el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth;};
+      if(!inViewport(box)) {box.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});return {state:'positioned'};}
+      const controls=[...box.querySelectorAll(control)];
+      if(!controls.length)return {state:'waiting'};
+      if(controls.length!==1)throw Error('Ambiguous native close control');
+      const el=controls[0];
+      if(el.closest('a,form,iframe')||el.matches('input,button[type="submit"],button[type="reset"]')||el.disabled||el.getAttribute('aria-disabled')==='true')throw Error('Unsafe native close control');
+      if((typeof el.checkVisibility==='function'&&!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))||getComputedStyle(el).pointerEvents==='none'||getComputedStyle(el).visibility!=='visible')return {state:'waiting'};
+      if(!inViewport(el)){el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});return {state:'positioned'};}
+      const rect=el.getBoundingClientRect(), x=Math.max(0,Math.min(innerWidth-1,rect.left+rect.width/2)), y=Math.max(0,Math.min(innerHeight-1,rect.top+rect.height/2));
+      const hit=document.elementFromPoint(x,y);
+      if(!hit||!(hit===el||el.contains(hit)))return {state:'waiting'};
+      el.click();
+      return {state:box.isConnected&&box.matches(container)?'waiting':'dismissed'};
+    },args:[plan.roots,container,control,plan.nonce,expected,locationIdentity]}),'native reader notice',10000);
+    await checkDocument(plan.nonce);
+    const result=r?.[0]?.result;
+    if(!result||!['positioned','waiting','dismissed','absent'].includes(result.state))throw Error('Native notice result unverified');
+    return result;
   }
   const plan=orderedDomPlan, item=payload.item;
   if(action!=='script_dom_read'||!plan||plan.tabId!==tabId||plan.expected!==expected||!/^[a-f0-9]{32}$/.test(payload.token||'')||!item||
@@ -1018,14 +1060,15 @@ async function orderedDomCommand(action,payload,tab) {
   await checkDocument(plan.nonce);
   const receipt=(state,extra={})=>({key:item.key,url:item.url,state,...extra});
   // Read only the declared img, never other DOM nodes or site internals.
-  const inspect=async (selector,roots,expected,position,mode,prior,maxBytes)=>{
+  const inspect=async (selector,roots,expected,position,mode,prior,maxBytes,locationIdentity)=>{
     // Chrome can return an InjectionResult without result when an injected
     // function throws. Keep every page-side outcome serializable, including
     // failures before the old canvas try/catch (selector/scroll/layout).
     let phase='document';
     try {
-    const canon=document.querySelector('link[rel="canonical"]')?.href||location.href;
-    if(canon!==expected) throw Error('ORDERED_DOM: wrong canonical document');
+    const loc=new URL(location.href); loc.hash='';
+    const canon=locationIdentity?loc.href:(document.querySelector('link[rel="canonical"]')?.href||location.href);
+    if(canon!==expected) throw Error('ORDERED_DOM: wrong chapter document');
     phase='locate';
     const readerRoots=[...new Set(roots.flatMap(s=>[...document.querySelectorAll(s)]))];
     const list=[...new Set(readerRoots.flatMap(root=>[...root.querySelectorAll(selector)]))];
@@ -1078,6 +1121,21 @@ async function orderedDomCommand(action,payload,tab) {
       const chosen=targets.find(v=>v.visible)||targets[0]||entries[0];
       const options={block:'center',inline:'nearest',behavior:'instant'};
       if(chosen.layout) {
+        // Native lazy loading can stall outside the viewport. Promote only
+        // the single visible, undecoded IMG selected by the verified plan.
+        // Never change its URL, reveal hidden UI, or accept positioning as proof.
+        if(entries.length===1 && chosen.visible && !chosen.decoded &&
+           chosen.e.getAttribute?.('loading')?.toLowerCase()==='lazy' &&
+           !chosen.e.closest('[inert],[hidden],[aria-hidden="true"]')) {
+          const raw=chosen.e.getAttribute('src')||'';
+          try {
+            const u=new URL(raw,location.href);
+            if(raw && u.protocol==='https:' && !u.username && !u.password && !u.port &&
+               (!chosen.declared || new URL(chosen.declared,location.href).href===u.href)) {
+              chosen.e.loading='eager';
+            }
+          } catch(_) { /* invalid source stays untouched */ }
+        }
         chosen.e.scrollIntoView(options);
         return {state:'positioned',strategy:'image'};
       }
@@ -1218,7 +1276,7 @@ async function orderedDomCommand(action,payload,tab) {
   const callInspect=async (mode,prior=null)=>{
     // DOM-only operations do not need the site's JS world. Isolate them from
     // overridden page globals; retain MAIN for existing authorized blob/canvas export.
-    const result=await checkedIO(chrome.scripting.executeScript({target,world:mode==='export'?'MAIN':'ISOLATED',func:inspect,args:[item.selector,plan.roots,expected,false,mode,prior,MAX_IMAGE_BYTES]}),'ordered DOM '+mode,35000);
+    const result=await checkedIO(chrome.scripting.executeScript({target,world:mode==='export'?'MAIN':'ISOLATED',func:inspect,args:[item.selector,plan.roots,expected,false,mode,prior,MAX_IMAGE_BYTES,locationIdentity]}),'ordered DOM '+mode,35000);
     await checkDocument(plan.nonce);
     const v=result?.[0]?.result;
     if(!v||typeof v.state!=='string') {
@@ -1521,6 +1579,60 @@ async function nativeChapterCommand(action,payload,tab) {
 
 async function execute(job) {
   const {action,payload={}}=job;
+
+  // COMICARCHIVER_SOURCE_DIAGNOSTICS_V1
+  if (action === 'diagnostic_capture' || action === 'diagnostic_scroll') {
+    const tab=await tabInfo();
+    if (!state?.managedSite || !state.managedNonce || tab.id!==state.tabId ||
+        new URL(tab.url).hostname!==state.managedSite)
+      throw Error('Diagnostics require the extension-owned source tab');
+    if (!chrome.scripting?.executeScript) throw Error('Diagnostics require Chrome or Edge');
+    const before=tab.url;
+    const func=action==='diagnostic_capture' ? () => {
+ const attrs = e => Object.fromEntries([...e.attributes].map(a=>[a.name,a.value]));
+ const selector = e => {
+   if(!e || e.nodeType!==1) return '';
+   const parts=[];
+   while(e && e.nodeType===1 && parts.length<12){
+     if(e.id){parts.unshift('#'+CSS.escape(e.id));break;}
+     const tag=e.localName; let n=1,p=e;
+     while((p=p.previousElementSibling)) if(p.localName===tag)n++;
+     parts.unshift(tag+':nth-of-type('+n+')');e=e.parentElement;
+   }
+   return parts.join(' > ');
+ };
+ const text = e => (e.innerText || e.textContent || '').trim().slice(0,500);
+ const row = e => ({selector:selector(e),tag:e.localName,text:text(e),attrs:attrs(e)});
+ const nodes = s => [...document.querySelectorAll(s)];
+ const scrolling = document.scrollingElement;
+ return {
+   html:document.documentElement.outerHTML,url:location.href,title:document.title,base:document.baseURI,lang:document.documentElement.lang,
+   metadata:nodes('meta,link[rel],h1,h2,h3,[itemprop],script[type="application/ld+json"]').map(row),
+   links:nodes('a[href],area[href]').map(e=>({...row(e),url:e.href})),
+   controls:nodes('button,select,[role="button"],[role="option"],[role="menuitem"],summary,input[type="radio"],input[type="checkbox"]').map(e=>({...row(e),options:e.options?[...e.options].map(o=>({value:o.value,text:o.text,selected:o.selected,attrs:attrs(o)})):undefined})),
+   images:nodes('img,picture source,canvas,svg image,[data-src],[data-original],[data-lazy-src],[data-image],[data-url]').map(e=>({...row(e),currentSrc:e.currentSrc||null,src:e.src||null,loaded:e.complete??null,naturalWidth:e.naturalWidth??null,naturalHeight:e.naturalHeight??null,rect:{x:e.getBoundingClientRect().x,y:e.getBoundingClientRect().y,w:e.getBoundingClientRect().width,h:e.getBoundingClientRect().height}})),
+   frames:nodes('iframe').map(row),
+   scripts:nodes('script[src]').map(e=>({src:e.src,attrs:attrs(e)})),
+   scroll:{top:scrolling?.scrollTop,height:scrolling?.scrollHeight,view:innerHeight},
+   scrollContainers:nodes('body,main,article,section,div').filter(e=>e.clientHeight>100&&e.scrollHeight>e.clientHeight+100&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>({selector:selector(e),top:e.scrollTop,height:e.scrollHeight,view:e.clientHeight})),
+   resources:performance.getEntriesByType('resource').map(e=>({url:e.name,type:e.initiatorType,transferSize:e.transferSize,decodedBodySize:e.decodedBodySize,duration:e.duration,responseStatus:e.responseStatus||null}))
+ };
+} : () => {
+ const root=document.scrollingElement;
+ const nested=[...document.querySelectorAll('main,article,section,div')].filter(e=>e.clientHeight>100&&e.scrollHeight>e.clientHeight+100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.getBoundingClientRect().width>200&&e.getBoundingClientRect().height>200);
+ const targets=[root,...nested].filter(Boolean);
+ return targets.map(e=>{const before=e.scrollTop;const view=e===root?innerHeight:e.clientHeight;e.scrollTop=Math.min(e.scrollHeight-view,before+Math.max(100,Math.floor(view*.8)));return {before,after:e.scrollTop,height:e.scrollHeight,view};});
+};
+    const raw=await checkedIO(chrome.scripting.executeScript({target:{tabId:tab.id},func}),
+      'diagnostic managed-tab inspection',30000);
+    const after=await tabInfo();
+    if(after.id!==tab.id || canonicalPage(after.url)!==canonicalPage(before))
+      throw Error('Diagnostic document changed during operation; capture again');
+    const value=raw?.[0]?.result;
+    if(value===undefined || value===null) throw Error('No diagnostic result');
+    return value;
+  }
+
   // Pairing already established the managed tab. Query features without
   // asking Chrome for a stable document or touching the source website.
   if (action==='script_capabilities') return scriptCapabilities();
@@ -2069,6 +2181,56 @@ async function releaseOwnedReader(session, includeWakeTabs=false) {
   console.info('COMIC_BRIDGE_READER_RELEASED tab_id='+id);
   return {closed:true,tab_id:id,auxiliary_closed:auxiliaryClosed};
 }
+// Managed-reader request prevention. Never change the user's other tabs or
+// disable reader JavaScript, CSS, image requests, authentication or API calls.
+const READER_FILTER_IDS=[827401,827402,827403];
+const READER_AD_DOMAINS=Object.freeze([
+  'doubleclick.net','googlesyndication.com','googleadservices.com',
+  'adnxs.com','adsrvr.org','adform.net','advertising.com','pubmatic.com',
+  'rubiconproject.com','openx.net','criteo.com','criteo.net','taboola.com',
+  'outbrain.com','popads.net','popcash.net','propellerads.com','exoclick.com',
+  'trafficjunky.net','adsterra.com','adservice.google.com','amazon-adsystem.com',
+  'bidswitch.net','adroll.com','smartadserver.com','yieldmo.com','33across.com',
+  'casalemedia.com','lijit.com','sharethrough.com','triplelift.com'
+]);
+function readerRequestRules(tabId) {
+  if(!Number.isInteger(tabId)||tabId<0)throw Error('Invalid owned reader tab');
+  const scope={tabIds:[tabId]};
+  const rule=(id,condition)=>({id,priority:1,action:{type:'block'},condition:{...scope,...condition}});
+  return [
+    rule(READER_FILTER_IDS[0],{requestDomains:[...READER_AD_DOMAINS],domainType:'thirdParty',resourceTypes:['script','sub_frame','image','xmlhttprequest','media','ping','other']}),
+    // Explicit advertising script filenames on third-party hosts only. A
+    // generic path containing "ad" is not sufficient to block a request.
+    rule(READER_FILTER_IDS[1],{domainType:'thirdParty',regexFilter:'^https?://[^/?#]+/([^?#]*/)?(adsbygoogle|adserver|adnetwork|adservice|advertising|popunder|popads)\\.js([?#].*)?$',resourceTypes:['script']}),
+    // A browser ping is hyperlink/beacon telemetry, not a reader image or API.
+    rule(READER_FILTER_IDS[2],{domainType:'thirdParty',resourceTypes:['ping']})
+  ];
+}
+let readerFilterQueue=Promise.resolve();
+function serializeReaderFilter(fn){const next=readerFilterQueue.then(fn);readerFilterQueue=next.catch(()=>{});return next;}
+async function armReaderFilter(tabId){
+  if(!chrome.declarativeNetRequest?.updateSessionRules)return false;
+  return serializeReaderFilter(async()=>{
+    await checkedIO(call(chrome.declarativeNetRequest,'updateSessionRules',{
+      removeRuleIds:READER_FILTER_IDS,addRules:readerRequestRules(tabId)
+    }),'install owned reader request filter',5000);
+    const rules=await checkedIO(call(chrome.declarativeNetRequest,'getSessionRules'),'verify owned reader request filter',5000);
+    if(!READER_FILTER_IDS.every(id=>rules.some(r=>r.id===id&&r.condition?.tabIds?.length===1&&r.condition.tabIds[0]===tabId)))
+      throw Error('Reader request filter installation was not verified');
+    console.info('READER_REQUEST_FILTER_READY tab_id='+tabId);
+    return true;
+  });
+}
+async function disarmReaderFilter(tabId){
+  if(!chrome.declarativeNetRequest?.getSessionRules)return;
+  return serializeReaderFilter(async()=>{
+    const rules=await call(chrome.declarativeNetRequest,'getSessionRules');
+    const ids=rules.filter(r=>READER_FILTER_IDS.includes(r.id)&&r.condition?.tabIds?.includes(tabId)).map(r=>r.id);
+    if(ids.length)await call(chrome.declarativeNetRequest,'updateSessionRules',{removeRuleIds:ids});
+  });
+}
+chrome.tabs.onRemoved?.addListener(tabId=>disarmReaderFilter(tabId).catch(e=>console.warn('READER_REQUEST_FILTER_CLEANUP:',String(e))));
+
 async function pickComicTab(site, startupUrl='', nonce='') {
   const requested=trustedStartupUrl(site,startupUrl);
   // Never silently fall back to a manual tab when an automatic startup URL is invalid.
@@ -2091,6 +2253,7 @@ async function pickComicTab(site, startupUrl='', nonce='') {
       (!nonce || t.url==='about:blank#comicarchiver-'+nonce)).sort((a,b)=>Number(!!b.active)-Number(!!a.active))[0];
     const previousSession=!!nonce && nonce!==saved.comicBridgeManagedNonce;
     if(managed && !previousSession && !wake) {
+      await armReaderFilter(managed.id);
       if(canonicalPage(managed.url)!==canonicalPage(requested)) {
         await cleanupArchiverTabs(managed.id,managed.url);
         return tabsUpdate(managed.id,{url:requested,active:true});
@@ -2099,8 +2262,23 @@ async function pickComicTab(site, startupUrl='', nonce='') {
     }
     // Create the destination BEFORE closing the former tab so that we never
     // close the only Chrome window and lose the extension during a restart.
-    const owned=wake ? await tabsUpdate(wake.id,{url:requested,active:true}) :
-      await call(chrome.tabs,'create',{url:requested,active:true});
+    let owned;
+    if(chrome.declarativeNetRequest?.updateSessionRules) {
+      // Blank staging tab ensures rules precede the first page request.
+      const staging=wake || await call(chrome.tabs,'create',{url:'about:blank',active:true});
+      try {
+        await armReaderFilter(staging.id);
+        owned=await tabsUpdate(staging.id,{url:requested,active:true});
+      } catch(e) {
+        await disarmReaderFilter(staging.id).catch(()=>{});
+        await call(chrome.tabs,'remove',staging.id).catch(()=>{});
+        throw e;
+      }
+    } else {
+      console.warn('READER_REQUEST_FILTER_UNAVAILABLE: browser has no session-rule API');
+      owned=wake ? await tabsUpdate(wake.id,{url:requested,active:true}) :
+        await call(chrome.tabs,'create',{url:requested,active:true});
+    }
     if(managed && managed.id!==owned.id) {
       try {await releaseOwnedReader({tabId:managed.id,managedSite:site,managedNonce:saved.comicBridgeManagedNonce||''},false);}
       catch(e) {console.warn('COMIC_BRIDGE_STALE_READER_RELEASE:',String(e));}
@@ -2262,6 +2440,8 @@ chrome.runtime.onInstalled?.addListener(()=>autoConnect());
 chrome.tabs.onActivated?.addListener(()=>autoConnect());
 chrome.tabs.onCreated?.addListener(()=>autoConnect());
 chrome.tabs.onUpdated?.addListener((_tabId,changeInfo)=>{
+  if(changeInfo?.url && !sourceMatches(changeInfo.url) && !/^about:blank(?:#|$)/.test(changeInfo.url))
+    disarmReaderFilter(_tabId).catch(e=>console.warn('READER_REQUEST_FILTER_CLEANUP:',String(e)));
   if(changeInfo?.url || changeInfo?.status==='complete') {
     autoConnect();
     // A wake tab can arrive AFTER an already-running extension paired. Close

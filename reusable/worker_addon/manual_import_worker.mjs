@@ -187,9 +187,11 @@ export async function manualRoute(req,env,deps){
  const comic=path.match(/^\/comics\/(import-[a-f0-9]{32})\/(.*)$/);
  const lib=path==='/api/manual-library';
  const local=path.match(/^\/api\/manual-comics\/(import-[a-f0-9]{32})\/local-(init|index|browser-token|recover)$/);
- if(!api&&!image&&!comic&&!lib&&!local)return null;
+ const catalog=path.match(/^\/api\/manual-comics\/(import-[a-f0-9]{32})\/catalog-check$/);
+ if(!api&&!image&&!comic&&!lib&&!local&&!catalog)return null;
  try{
   if(!['GET','HEAD'].includes(method)&&req.headers.get('Origin')!==u.origin)throw new Invalid('Same-origin required',403);
+  if(catalog){if(method!=='POST')throw new Invalid('Method not allowed',405);if(!deps.githubConfigured(env))throw new Invalid('GitHub streaming not configured',503);try{return json(await catalogCheck(env,deps,catalog[1],await payload(req)));}catch(e){if(e.retry||e.githubFailure?.throttled){const response=json({error:'GitHub catalog check rate limited'},429);response.headers.set('Retry-After',e.retry||String(Math.max(60,Number(e.githubFailure?.retry)||0,(Number(e.githubFailure?.reset)||0)-Math.floor(Date.now()/1000)+3)));return response;}throw e;}}
   if(image){
    if(!['GET','HEAD'].includes(method))throw new Invalid('Method not allowed',405);
    if(!env.JOURNEY_DB)throw new Invalid('Import catalog unavailable',503);
@@ -325,10 +327,21 @@ export async function manualRoute(req,env,deps){
    const total=await db.prepare("SELECT COUNT(*) AS n FROM (SELECT sha FROM manual_pages_v1 WHERE slug=? UNION SELECT sha FROM manual_local_pages_v1 WHERE slug=? UNION SELECT json_extract(value,'$.sha') FROM json_each(?))").bind(slug,slug,compact).first();
    if(Number(total.n)>LIMIT*3)throw new Invalid('Too many staged pages',413);
    if(!receipt){
-    const insert=db.prepare("INSERT OR IGNORE INTO manual_local_pages_v1(slug,sha,width,height,size,repo,format) SELECT ?,json_extract(value,'$.sha'),json_extract(value,'$.width'),json_extract(value,'$.height'),json_extract(value,'$.size'),?,json_extract(value,'$.format') FROM json_each(?) WHERE EXISTS(SELECT 1 FROM manual_comics_v1 WHERE slug=? AND revision=? AND status!='deleted')").bind(slug,repo,compact,slug,r.revision);
+    const previous=(await db.prepare(catalogSelect+" AND p.sha IN (SELECT json_extract(value,'$.sha') FROM json_each(?))").bind(slug,compact).all()).results||[];
+    const oldBySha=new Map(previous.map(p=>[p.sha,p])),changed=new Map();
+    for(const p of idx.pages){const old=oldBySha.get(p.sha);if(!old)continue;
+     if(old.width!==p.width||old.height!==p.height||old.size!==p.size)throw new Invalid('Conflicting metadata for an existing page',409);
+     if(old.repo===repo&&old.format===(p.format??'png')&&old.pack===(p.pack??null)&&old.offset===(p.offset??null)&&old.pack_size===(p.packSize??null))continue;
+     const path=p.pack?'packs/'+p.pack+'.bin':'pages/'+p.sha+'.'+(p.format??'png');
+     if(!changed.has(path))changed.set(path,{path,digest:p.pack||p.sha,size:p.pack?p.packSize:p.size,rows:[]});
+     changed.get(path).rows.push({...p,pack:p.pack??null});
+    }
+    for(const g of changed.values())if(!await validateObject(env,deps,repo,inventory,g))throw new Invalid('Cannot verify replacement storage for existing page; catalog retained',409);
+    const insert=db.prepare("INSERT INTO manual_local_pages_v1(slug,sha,width,height,size,repo,format) SELECT ?,json_extract(value,'$.sha'),json_extract(value,'$.width'),json_extract(value,'$.height'),json_extract(value,'$.size'),?,json_extract(value,'$.format') FROM json_each(?) WHERE EXISTS(SELECT 1 FROM manual_comics_v1 WHERE slug=? AND revision=? AND status!='deleted') ON CONFLICT(slug,sha) DO UPDATE SET width=excluded.width,height=excluded.height,size=excluded.size,repo=excluded.repo,format=excluded.format").bind(slug,repo,compact,slug,r.revision);
     const mark=db.prepare("INSERT OR IGNORE INTO manual_index_receipts_v1(slug,revision,volume,digest,count) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM manual_comics_v1 WHERE slug=? AND revision=? AND status!='deleted')").bind(slug,r.revision,body.volume,body.index,idx.pages.length,slug,r.revision);
-    const packInsert=db.prepare("INSERT OR IGNORE INTO manual_pack_pages_v1(slug,sha,pack,offset,pack_size) SELECT ?,json_extract(value,'$.sha'),json_extract(value,'$.pack'),json_extract(value,'$.offset'),json_extract(value,'$.packSize') FROM json_each(?) WHERE json_type(value,'$.pack')='text' AND NOT EXISTS(SELECT 1 FROM manual_local_pages_v1 p WHERE p.slug=? AND p.sha=json_extract(value,'$.sha')) AND EXISTS(SELECT 1 FROM manual_comics_v1 WHERE slug=? AND revision=? AND status!='deleted')").bind(slug,compact,slug,slug,r.revision);
-    try{const results=await db.batch([packInsert,insert,mark]);if(results?.some(x=>x.success===false))throw Error('D1 returned an unsuccessful batch');}catch(e){const limited=providerFailure(e);if(limited)return limited;console.error('MANUAL_INDEX_D1',String(e?.message||e));throw new Invalid('D1 page-index transaction failed. Uploaded files are retained. Check Worker logs for MANUAL_INDEX_D1.',503);}
+    const packDelete=db.prepare("DELETE FROM manual_pack_pages_v1 WHERE slug=? AND sha IN (SELECT json_extract(value,'$.sha') FROM json_each(?)) AND EXISTS(SELECT 1 FROM manual_comics_v1 WHERE slug=? AND revision=? AND status!='deleted')").bind(slug,compact,slug,r.revision);
+    const packInsert=db.prepare("INSERT INTO manual_pack_pages_v1(slug,sha,pack,offset,pack_size) SELECT ?,json_extract(value,'$.sha'),json_extract(value,'$.pack'),json_extract(value,'$.offset'),json_extract(value,'$.packSize') FROM json_each(?) WHERE json_type(value,'$.pack')='text' AND EXISTS(SELECT 1 FROM manual_comics_v1 WHERE slug=? AND revision=? AND status!='deleted')").bind(slug,compact,slug,r.revision);
+    try{const results=await db.batch([packDelete,packInsert,insert,mark]);if(results?.some(x=>x.success===false))throw Error('D1 returned an unsuccessful batch');}catch(e){const limited=providerFailure(e);if(limited)return limited;console.error('MANUAL_INDEX_D1',String(e?.message||e));throw new Invalid('D1 page-index transaction failed. Uploaded files are retained. Check Worker logs for MANUAL_INDEX_D1.',503);}
    }
    const current=await row(db,slug);if(!current||current.status==='deleted'||current.revision!==r.revision)throw new Invalid('Import changed during index registration',409);
    return json({ok:true,count:idx.pages.length,...(body.recover?{pages:idx.pages}: {})});
@@ -411,6 +424,106 @@ export async function manualRoute(req,env,deps){
 }
 
 
+
+// Shared import catalog reconciliation. The candidate list is supplied by the
+// existing installation, never by a client or by guessed volume numbers.
+const catalogSelect='SELECT p.sha,p.width,p.height,p.size,p.repo,p.format,b.pack,b.offset,b.pack_size FROM manual_local_pages_v1 p LEFT JOIN manual_pack_pages_v1 b ON b.slug=p.slug AND b.sha=p.sha WHERE p.slug=?';
+async function catalogGroups(db,slug,r){
+ const wanted=new Set(JSON.parse(r.chapters).flatMap(c=>c.pages));
+ const rows=(await db.prepare(catalogSelect).bind(slug).all()).results||[];
+ const legacy=new Set(((await db.prepare('SELECT sha FROM manual_pages_v1 WHERE slug=?').bind(slug).all()).results||[]).map(p=>p.sha));
+ const groups=new Map();
+ for(const raw of rows){
+  const p=locationFor(raw,slug,raw.sha),digest=p.pack||p.sha,key=p.repo+'/'+p.path;
+  if(!groups.has(key))groups.set(key,{repo:p.repo,path:p.path,digest,size:p.pack?p.pack_size:p.size,rows:[],active:false});
+  const g=groups.get(key);if(g.size!==(p.pack?p.pack_size:p.size)||g.digest!==digest)throw new Invalid('Conflicting imported storage metadata',409);
+  g.rows.push(raw);if(wanted.has(p.sha)&&!legacy.has(p.sha))g.active=true;
+ }
+ return [...groups.values()].filter(g=>g.active);
+}
+function checkedInventory(inv){
+ if(inv?.throttled||inv?.status===429){const e=new Invalid('GitHub catalog check rate limited; retry later',429);e.retry=String(Math.max(60,Number(inv.retry)||0,(Number(inv.reset)||0)-Math.floor(Date.now()/1000)+3));throw e;}
+ if(!inv||![200,404,422].includes(inv.status))throw new Invalid('Cannot check imported repository: '+(inv?.stage||'inventory')+' HTTP '+(inv?.status||503),503);
+ return inv;
+}
+async function validateObject(env,deps,repo,inventory,g){
+ const f=await deps.githubFile(env,repo,g.path,{ref:inventory.branch,readToken:inventory.readToken});
+ if(f?.throttled||f?.status===429)checkedInventory(f);
+ if(!f||![200,404].includes(f.status))throw new Invalid('Cannot verify replacement object: HTTP '+(f?.status||503),503);
+ if(f.status!==200||f.body?.length!==g.size)return false;
+ try{
+  const plain=await restoreStorage(f.body,g.digest);
+  for(const r of g.rows){const bytes=r.pack?plain.subarray(r.offset,r.offset+r.size):plain;if(bytes.length!==r.size||await deps.shaHex(bytes)!==r.sha)return false;}
+  return true;
+ }catch{return false;}
+}
+// Share inventory promises inside a bounded repair request. No credential or
+// object bytes are returned to the browser, and no writes to GitHub occur.
+function repairContext(env,deps,slug){
+ let names;const inventories=new Map();
+ return {names:()=>names??=(async()=>{if(!deps.importVolumeNames)throw new Invalid('Installed repository inventory unavailable',503);const actual=await deps.importVolumeNames(env,slug);if(!Array.isArray(actual))throw new Invalid('Installed repository inventory unavailable',503);return actual;})(),inventory:(candidate)=>{const key=candidate.name+':'+candidate.id;if(!inventories.has(key))inventories.set(key,Promise.resolve().then(()=>deps.importVolumeInventory(env,candidate.name,{repositoryId:candidate.id})).then(checkedInventory));return inventories.get(key);}};
+}
+async function reconcileObject(db,env,deps,slug,r,g,primary,context=repairContext(env,deps,slug)){
+ if(primary.status===200&&primary.files.get(g.path)===g.size)return {state:'present',repo:g.repo,source:g.digest};
+ const actual=await context.names();
+ const candidates=actual.filter(x=>x.name!==g.repo&&new RegExp('^'+slug+'-vol-[0-9]{3,16}$').test(x.name)&&Number.isSafeInteger(x.id)&&x.id>0);
+ let checked=0;
+ for(const candidate of candidates){
+  const inv=await context.inventory(candidate);checked++;
+  if(inv.status!==200||inv.files.get(g.path)!==g.size)continue;
+  if(!await validateObject(env,deps,candidate.name,inv,g))continue;
+  // Compare the complete original page and pack metadata in the same atomic
+  // statement. A concurrent edit aborts rather than moving any unverified row.
+  const expected=JSON.stringify(g.rows),keys=['sha','width','height','size','repo','format','pack','offset','pack_size'];
+  const match=keys.map(k=>`a.${k} IS json_extract(e.value,'$.${k}')`).join(' AND ');
+  const sql=`UPDATE manual_local_pages_v1 SET repo=? WHERE slug=? AND repo=? AND sha IN (SELECT json_extract(value,'$.sha') FROM json_each(?)) AND EXISTS (SELECT 1 FROM manual_comics_v1 WHERE slug=? AND status='published' AND revision=?) AND (SELECT COUNT(*) FROM (${catalogSelect}) a WHERE EXISTS (SELECT 1 FROM json_each(?) e WHERE ${match}))=?`;
+  const result=await db.prepare(sql).bind(candidate.name,slug,g.repo,expected,slug,r.revision,slug,expected,g.rows.length).run();
+  if(result.meta?.changes!==g.rows.length)throw new Invalid('Catalog changed during repair; retry the check',409);
+  return {state:'repaired',from:g.repo,repo:candidate.name,source:g.digest,pages:g.rows.length};
+ }
+ throw new Invalid('No checksum-verified copy of '+g.path+' in '+checked+' accessible alternate volumes of this import; catalog unchanged for this object',409);
+}
+export async function catalogCheck(env,deps,slug,body){
+ if(!SLUG.test(slug)||!body||!['list','scan','repair','repair-batch'].includes(body.mode))throw new Invalid('Invalid catalog check operation');
+ const db=await ready(env.JOURNEY_DB),r=await row(db,slug);
+ if(!r||r.status!=='published')throw new Invalid('Comic is not published',404);
+ const groups=await catalogGroups(db,slug,r);
+ if(body.mode==='list')return {repos:[...new Set(groups.map(g=>g.repo))]};
+ const isBatch=body.mode==='repair-batch';
+ if(isBatch&&(!Array.isArray(body.sources)||!body.sources.length||body.sources.length>4||new Set(body.sources).size!==body.sources.length||body.sources.some(x=>typeof x!=='string'||!SHA.test(x))))throw new Invalid('Invalid catalog repair batch',400);
+ if(typeof body.repo!=='string'||(isBatch&&!new RegExp('^'+slug+'-vol-[0-9]{3,16}$').test(body.repo)))throw new Invalid('Repository not in published import catalog',409);
+ const inRepo=groups.some(g=>g.repo===body.repo);
+ if(!inRepo){
+  // A lost response may be retried after all requested objects were moved.
+  if(body.mode==='repair'&&SHA.test(body.source||'')&&groups.some(g=>g.digest===body.source))return {state:'already mapped',source:body.source};
+  if(isBatch&&body.sources.every(source=>groups.some(g=>g.digest===source)))return {results:body.sources.map(source=>({state:'already mapped',source}))};
+  throw new Invalid('Repository not in published import catalog',409);
+ }
+ if(!deps.importVolumeInventory)throw new Invalid('Import inventory unavailable',503);
+ const context=repairContext(env,deps,slug);
+ let primary=checkedInventory(await deps.importVolumeInventory(env,body.repo,{fresh:body.mode==='scan'}));
+ if([404,422].includes(primary.status)&&deps.importVolumeNames){const actual=await context.names();const known=actual.find(x=>x.name===body.repo&&Number.isSafeInteger(x.id)&&x.id>0);if(known)primary=body.mode==='scan'?checkedInventory(await deps.importVolumeInventory(env,body.repo,{repositoryId:known.id,fresh:true})):await context.inventory(known);}
+ if(body.mode==='scan')return {repo:body.repo,missing:groups.filter(g=>g.repo===body.repo&&(primary.status!==200||primary.files.get(g.path)!==g.size)).map(g=>g.digest)};
+ if(isBatch){
+  // Validate the complete request before changing any row. Each object still
+  // has its own checksum and atomic compare-and-swap; no parallel D1 writes.
+  const selected=body.sources.map(source=>({source,g:groups.find(g=>g.repo===body.repo&&g.digest===source)}));
+  if(selected.some(({source,g})=>!g&&!groups.some(x=>x.digest===source)))throw new Invalid('Source not in published import catalog',409);
+  const results=[];let bytes=0;
+  for(const {source,g} of selected){
+   // Bound work per Worker invocation without rejecting large valid objects.
+   // At least one object is always attempted; the caller resumes the remainder.
+   if(results.length&&g&&bytes+g.size>8*1024*1024)break;
+   results.push(g?await reconcileObject(db,env,deps,slug,r,g,primary,context):{state:'already mapped',source});
+   if(g)bytes+=g.size;
+  }
+  return {results};
+ }
+ if(body.mode!=='repair'||!SHA.test(body.source||''))throw new Invalid('Invalid catalog check operation');
+ const g=groups.find(g=>g.repo===body.repo&&g.digest===body.source);
+ if(!g){if(groups.some(g=>g.digest===body.source))return {state:'already mapped',source:body.source};throw new Invalid('Source not in published import catalog',409);}
+ return reconcileObject(db,env,deps,slug,r,g,primary,context);
+}
 
 // Published page provenance only. Resolve legacy files and modern packs in
 // one bounded catalog query per import; no image bytes or tokens are returned.
