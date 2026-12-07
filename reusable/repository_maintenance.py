@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 PORT=18767
-PROTOCOL_VERSION="snapshot-audit-resume-v2"
+PROTOCOL_VERSION="snapshot-conversion-batches-v3"
 ORIGIN='https://open-reader.av-chatbot1.workers.dev'
 OID=re.compile(r'[0-9a-f]{40}\Z')
 VOLUME=re.compile(r'[a-z0-9][a-z0-9-]{0,159}-vol-[0-9]{3,16}\Z')
@@ -130,6 +130,144 @@ def compact_snapshot(remote, branch, expected, tree, env, *, filter_blobs=True, 
         return {'head':new,'tree':tree,'compacted':True,'processed':len(rows or []),'changed':changed}
 
 
+
+# Batches bound newly changed payload, not the total size of the commit tree.
+# Every successful publication is a root snapshot. A crash cannot invalidate
+# previously published batches; a fresh lease and the journal prove resumption.
+CONVERSION_BATCH_BYTES=256*1024**2
+CONVERSION_BATCH_FILES=1000
+CONVERSION_PUSH_INTERVAL=15
+
+def _conversion_checkpoint(path, value):
+    if path is None: return
+    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    fd,tmp=tempfile.mkstemp(prefix='.conversion-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as stream:
+            json.dump(value,stream,separators=(',',':'));stream.flush();os.fsync(stream.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+
+def convert_snapshot_batches(remote,branch,expected,tree,env,*,rows,desired,journal=None,
+                             batch_bytes=CONVERSION_BATCH_BYTES,batch_files=CONVERSION_BATCH_FILES,
+                             push_interval=CONVERSION_PUSH_INTERVAL):
+    import hashlib
+    from .comic_storage_codec import restore_storage,encode_storage
+    from .github_cooldown import git_throttled,git_size_rejected,backoff,wait
+    require(OID.fullmatch(expected or '') and OID.fullmatch(tree or ''),'Invalid expected snapshot')
+    require(isinstance(branch,str) and branch and not branch.startswith('-'),'Invalid branch')
+    require(isinstance(desired,bool) and isinstance(rows,list) and 0<len(rows)<=18000,'Invalid conversion plan')
+    require(batch_bytes>0 and batch_files>0,'Invalid batch policy')
+    rows=sorted(rows,key=lambda r:r.get('path',''));seen=set()
+    for r in rows:
+        path=r.get('path','');sha=r.get('sha','')
+        require(isinstance(path,str) and re.fullmatch(r'(?:chapters/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.(?:jpe?g|png|webp|gif|avif|bmp)|pages/[a-f0-9]{64}\.(?:png|jpg)|packs/[a-f0-9]{64}\.bin)',path,re.I) and all(x not in ('.','..') for x in path.split('/')) and path not in seen and re.fullmatch(r'[a-f0-9]{64}',sha or ''),'Invalid conversion file')
+        seen.add(path)
+    fingerprint=hashlib.sha256(json.dumps([remote,branch,desired,rows],sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    ref='refs/heads/'+branch
+    job=None
+    if journal and Path(journal).is_file():
+        try:job=json.loads(Path(journal).read_text(encoding='utf-8'))
+        except (OSError,ValueError):job=None
+    if not isinstance(job,dict) or job.get('fingerprint')!=fingerprint:job=None
+    # A lost HTTP response after a successful push is reconciled by its exact
+    # candidate ref and tree, never by assuming that the write was successful.
+    if job and job.get('pending'):
+        pending=job['pending']
+        if expected==pending['head'] and tree==pending['tree']:
+            job.update(head=expected,tree=tree,next=pending['next'],changed=pending['changed'],pending=None)
+        elif expected==job.get('head') and tree==job.get('tree'):
+            job['pending']=None
+        else:job=None
+    if not job or job.get('head')!=expected or job.get('tree')!=tree or not isinstance(job.get('next'),int) or not 0<=job['next']<=len(rows):
+        job={'fingerprint':fingerprint,'head':expected,'tree':tree,'next':0,'changed':0,'pending':None,'last_push':0}
+    refhead=expected
+    with tempfile.TemporaryDirectory(prefix='or-convert-') as work:
+        git_call(work,env,'init','--bare','-q');git_call(work,env,'remote','add','origin',remote)
+        require(refs(work,env)=={ref:expected},'Other refs exist or branch changed; refusing history rewrite')
+        if job['next']==len(rows):
+            activity(f'Conversion checkpoint already verified: {len(rows)}/{len(rows)}')
+            return {'head':expected,'tree':tree,'compacted':True,'processed':len(rows),'changed':0,'resumed':True}
+        git_call(work,env,'fetch','--depth=1','--no-tags','origin',ref)
+        require(git_call(work,env,'rev-parse','FETCH_HEAD').decode().strip()==expected,'Branch changed during fetch')
+        require(git_call(work,env,'rev-parse','FETCH_HEAD^{tree}').decode().strip()==tree,'Snapshot tree mismatch; refresh audit')
+        index={}
+        for item in git_call(work,env,'ls-tree','-r','-l','-z',expected).split(b'\0'):
+            if not item:continue
+            meta,path=item.split(b'\t',1);mode,kind,oid,size=meta.decode('ascii').split()
+            require(kind=='blob' and mode in ('100644','100755'),'Unexpected archive entry')
+            index[path.decode('utf-8','surrogateescape')]=(mode,oid,int(size))
+        for row in rows:
+            require(row['path'] in index and index[row['path']][0]=='100644','Indexed file missing or unexpected mode: '+row['path'])
+        # Encoding preserves byte length. Enforce the hard blob guard here;
+        # audit and repair the actual published volume capacity afterward.
+        sizes=[v[2] for v in index.values()]
+        require(max(sizes,default=0)<100*1024**2,'Existing Git object exceeds safe individual-file limit; repair required')
+        _conversion_checkpoint(journal,job)
+        activity(f'Verified conversion checkpoint {job["next"]}/{len(rows)} files')
+        changed_this_run=0;rooted=False
+        while job['next']<len(rows):
+            start=job['next'];end=start;payload=0
+            while end<len(rows) and end-start<batch_files:
+                size=index[rows[end]['path']][2]
+                if end>start and payload+size>batch_bytes:break
+                payload+=size;end+=1
+            updates=[]
+            for position,row in enumerate(rows[start:end],start+1):
+                path=row['path'];sha=row['sha'];mode,oid,size=index[path]
+                raw=git_call(work,env,'cat-file','blob',oid)
+                require(len(raw)==size,'Git blob length mismatch: '+path)
+                plain=restore_storage(raw,sha);next_bytes=encode_storage(plain,sha) if desired else plain
+                require(len(next_bytes)==size and hashlib.sha256(restore_storage(next_bytes,sha)).hexdigest()==sha,'Storage verification failed: '+path)
+                if raw!=next_bytes:
+                    blob=git_call(work,env,'hash-object','-w','--stdin',data=next_bytes).decode().strip()
+                    updates.append((path,mode,blob))
+                activity(f'Processed files {position}/{len(rows)}')
+            # Explicit size rejection shrinks the attempted batch. Nothing is
+            # published until the lease succeeds; verified earlier batches stay.
+            while True:
+                selected={r['path'] for r in rows[start:end]}
+                chosen=[(path,mode,oid) for path,mode,oid in updates if path in selected]
+                current_tree=job['tree'];git_call(work,env,'read-tree',current_tree)
+                if chosen:
+                    data=b''.join((mode+' '+oid+'\t'+path).encode()+b'\0' for path,mode,oid in chosen)
+                    git_call(work,env,'update-index','-z','--index-info',data=data)
+                next_tree=git_call(work,env,'write-tree').decode().strip()
+                header=git_call(work,env,'cat-file','-p',refhead).split(b'\n\n',1)[0]
+                has_parent=any(line.startswith(b'parent ') for line in header.splitlines())
+                if not chosen and not has_parent:
+                    job.update(next=end,pending=None);_conversion_checkpoint(journal,job);break
+                new=git_call(work,env,'commit-tree',next_tree,data=b'Update verified archive snapshot\n').decode().strip()
+                require(git_call(work,env,'rev-parse',new+'^{tree}').decode().strip()==next_tree,'New tree mismatch')
+                job['pending']={'head':new,'tree':next_tree,'next':end,'changed':job['changed']+len(chosen)};_conversion_checkpoint(journal,job)
+                delay=push_interval-(time.time()-job.get('last_push',0))
+                if delay>0:activity(f'Git push pacing: {delay:.1f}s');time.sleep(delay)
+                require(refs(work,env)=={ref:refhead},'Remote changed; lease-protected conversion stopped')
+                too_large=False;attempt=0
+                while True:
+                    try:
+                        git_call(work,env,'push','--force-with-lease='+ref+':'+refhead,'origin',new+':'+ref)
+                        break
+                    except (RuntimeError,subprocess.TimeoutExpired) as e:
+                        observed=refs(work,env)
+                        if observed=={ref:new}:break
+                        require(observed=={ref:refhead},'Remote changed; lease-protected conversion stopped')
+                        if git_size_rejected(str(e)) and end-start>1:too_large=True;break
+                        if git_throttled(str(e)):wait(backoff(attempt),'GitHub Git transport throttled')
+                        elif (isinstance(e,subprocess.TimeoutExpired) or transient_git(str(e))) and attempt<8:wait(min(300,2**(attempt+1)),'Git push interrupted; verified original ref')
+                        else:raise
+                        attempt+=1
+                if too_large:
+                    end=start+max(1,(end-start)//2);job['pending']=None;_conversion_checkpoint(journal,job);activity(f'Git push size rejected; shrinking batch to {end-start} files');continue
+                require(refs(work,env)=={ref:new},'Remote snapshot verification failed')
+                refhead=new;rooted=True
+                job.update(head=new,tree=next_tree,next=end,changed=job['changed']+len(chosen),pending=None,last_push=time.time());_conversion_checkpoint(journal,job)
+                changed_this_run+=len(chosen);break
+            activity(f'Verified conversion checkpoint {job["next"]}/{len(rows)} files')
+        return {'head':job['head'],'tree':job['tree'],'compacted':rooted,'processed':len(rows),'changed':changed_this_run,'checkpoints':True}
+
 def run_service(origin):
     from .local_comic_uploader import credentials
     gh=credentials(); code=secrets.token_urlsafe(24); lock=threading.Lock()
@@ -184,7 +322,10 @@ def run_service(origin):
                         if self.path=='/redistribute':
                             from .volume_redistribution import redistribute
                             result=redistribute(gh,origin,repo,info['default_branch'],body.get('head'),body.get('tree'))
-                        else: result=compact_snapshot(f'https://github.com/{gh.owner}/{repo}.git',info['default_branch'],body.get('head'),body.get('tree'),gh.env,rows=body.get('rows') if self.path=='/convert' else None,desired=body.get('desired'))
+                        elif self.path=='/convert':
+                            journal=Path(__file__).resolve().parents[1]/'.archiver_state'/'repository-conversion'/gh.owner.lower()/f'{repo}.json'
+                            result=convert_snapshot_batches(f'https://github.com/{gh.owner}/{repo}.git',info['default_branch'],body.get('head'),body.get('tree'),gh.env,rows=body['rows'],desired=body['desired'],journal=journal)
+                        else: result=compact_snapshot(f'https://github.com/{gh.owner}/{repo}.git',info['default_branch'],body.get('head'),body.get('tree'),gh.env)
                         emit(repo+' · '+self.path[1:]+' completed',working=False)
                     except Exception as e:
                         emit(repo+' · '+self.path[1:]+' failed: '+str(e)[:500],working=False)

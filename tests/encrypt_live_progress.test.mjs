@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFileSync} from 'node:fs';
+const src=readFileSync(new URL('../reusable/encrypt/app.mjs',import.meta.url),'utf8');
+const elements=new Map();const el=id=>{if(!elements.has(id))elements.set(id,{hidden:true,textContent:'',value:0,max:1,removeAttribute(){this.indeterminate=true;}});return elements.get(id);};
+const ctx={$:el,logActivity(){},progress:{hidden:false,value:0,max:12,hasAttribute:()=>true}};
+vm.createContext(ctx);vm.runInContext(src.slice(src.indexOf('let currentWork=null;'),src.indexOf('// Separate durable evidence'))+'\nthis.begin=beginWork;this.event=browserProgress;this.overall=paintOverall;',ctx);
+ctx.begin('vol-001',12);ctx.event({repo:'vol-001',stage:'Hashing',processed:4,checkpoint:0,path:'pages/a'});assert.equal(el('#current-progress').value,4);assert.match(el('#current-progress-label').textContent,/Hashing · pages\/a/);assert.match(el('#checkpoint-progress').textContent,/0 \/ 12/);ctx.event({repo:'vol-002',stage:'Hashing',processed:8,checkpoint:0});assert.equal(el('#current-progress').value,4);ctx.event({repo:'vol-001',stage:'Verified',processed:4,checkpoint:3});assert.match(el('#checkpoint-progress').textContent,/3 \/ 12/);ctx.event({repo:'vol-001',stage:'Verified',processed:12,checkpoint:12});assert.equal(el('#current-progress').value,12);ctx.overall();assert.match(el('#overall-progress-label').textContent,/0 \/ 12 files fully verified/);ctx.progress.value=12;ctx.overall();assert.match(el('#overall-progress-label').textContent,/12 \/ 12 files fully verified/);ctx.begin('vol-003',8);assert.equal(el('#current-progress').value,0);
+const page=readFileSync(new URL('../reusable/encrypt/index.html',import.meta.url),'utf8');for(const id of ['current-progress','overall-progress-label','checkpoint-progress','inline-activity'])assert(page.includes(`id="${id}"`));
+console.log('PASS: live browser hashing and file progress, separate verified count and repository counter, markup');

@@ -1,37 +1,65 @@
 import {retryAuthorization,metadataCache,auditReadWaves} from './history.mjs';
-import {GitArchive,safePlan,nativePlan,auditRepository,repositorySnapshot,previouslyCleanSummary} from './git.mjs';
+import {GitArchive,safePlan,nativePlan,auditRepository,repositorySnapshot,previouslyCleanSummary,auditTree,summarizeRepository,AUDIT_LIMITS} from './git.mjs';
 import {digest} from './codec.mjs';
+import {sampleOrdered,readerSamples,snapshotEvidence,verifyReaderPage} from './diagnostics.mjs';
 import {quotaFetch,limited} from '../manual-direct-upload.js';
 const $=s=>document.querySelector(s),grid=$('#grid'),save=$('#save'),verify=$('#verify'),cancel=$('#cancel'),audit=$('#audit'),progress=$('#progress');
-const MAINTENANCE_PROTOCOL='snapshot-audit-resume-v2';
-let maintenanceCode='',pairingCancelled=false;
 const te=new TextEncoder();let comics=[],artwork=new Map(),states=new Map(),desired=new Map(),dirty=new Set(),owner='',busy=false,stopped=false;
 async function site(url,body){const method=body?'POST':'GET',t=Date.now();logActivity(`${method} ${url} started`);let response;try{response=await fetch(url,{credentials:'same-origin',cache:'no-store',...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});}catch(e){logActivity(`${method} ${url} failed: ${e.name}`);throw e;}logActivity(`${method} ${url} → HTTP ${response.status} (${((Date.now()-t)/1000).toFixed(1)}s)`);if(!response.ok){let detail;try{detail=(await response.json()).error}catch{}throw Error(detail||'Open Reader HTTP '+response.status);}return response.json();}
 // One in-page progress surface; no notifications per countdown tick. Log
 // event boundaries, not repeated heartbeat text. Never log tokens or bodies.
-const activity=[],activityLast=new Map(),activityLimit=20000;let activityDropped=0,activityPaint=0,paintedCount=0,paintedDropped=-1,localCursor=0,localPoll=null;
+const activity=[],activityLast=new Map(),activityLimit=20000;let activityDropped=0,activityPaint=0,paintedCount=0,paintedDropped=-1;
 const cleanLog=s=>String(s??'').replace(/(?:github_pat_|gh[opusr]_)[A-Za-z0-9_]+/g,'[redacted]').replace(/Bearer\s+[A-Za-z0-9_.-]+/gi,'Bearer [redacted]');
 function paintActivity(){activityPaint=0;const el=$('#activity-lines');if(!$('#activity-dialog').open)return;const follow=$('#activity-follow').checked,top=el.scrollTop;if(paintedDropped!==activityDropped||paintedCount>activity.length){el.textContent=(activityDropped?`[${activityDropped} older entries omitted]\n`:'')+activity.join('\n');}else if(activity.length>paintedCount){el.append(document.createTextNode((paintedCount?'\n':'')+activity.slice(paintedCount).join('\n')));}paintedCount=activity.length;paintedDropped=activityDropped;el.scrollTop=follow?el.scrollHeight:top;}
-function logActivity(text,key=''){text=cleanLog(text);if(key){const normalized=text.replace(/cooldown \d+s/g,'cooldown').replace(/retry in \d+s/g,'retry in …').replace(/\(\d+s\)/g,'');if(activityLast.get(key)===normalized)return;activityLast.set(key,normalized);}activity.push(new Date().toLocaleTimeString()+'  '+text);if(activity.length>activityLimit){activity.shift();activityDropped++;}if($('#activity-dialog').open&&!activityPaint)activityPaint=setTimeout(paintActivity,150);}
+function paintInline(){const el=$('#inline-activity');if(!el)return;const atBottom=el.scrollHeight-el.scrollTop-el.clientHeight<30;el.textContent=activity.slice(-300).join('\n');if(atBottom)el.scrollTop=el.scrollHeight;}
+let inlineTimer=0;
+function queueInline(){if(!inlineTimer)inlineTimer=setTimeout(()=>{inlineTimer=0;paintInline();},150);}
+function logActivity(text,key=''){text=cleanLog(text);if(key){const normalized=text.replace(/cooldown \d+s/g,'cooldown').replace(/retry in \d+s/g,'retry in …').replace(/\(\d+s\)/g,'');if(activityLast.get(key)===normalized)return;activityLast.set(key,normalized);}activity.push(new Date().toLocaleTimeString()+'  '+text);if(activity.length>activityLimit){activity.shift();activityDropped++;}if($('#activity-dialog').open&&!activityPaint)activityPaint=setTimeout(paintActivity,150);queueInline();}
 const logText=()=> (activityDropped?`[${activityDropped} older entries omitted]\n`:'')+activity.join('\n');
 $('#activity-open').onclick=()=>{$('#activity-dialog').showModal();paintActivity();};$('#activity-close').onclick=()=>$('#activity-dialog').close();$('#activity-copy').onclick=async()=>{try{await navigator.clipboard.writeText(logText());}catch(e){logActivity('Clipboard unavailable; use Download log');}};$('#activity-export').onclick=()=>{const url=URL.createObjectURL(new Blob([logText()],{type:'text/plain'})),a=document.createElement('a');a.href=url;a.download='open-reader-activity.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
-function status(s,detail=''){const a=$('#status'),b=$('#detail');if(a.textContent!==s)a.textContent=s;if(b.textContent!==detail)b.textContent=detail;$('#activity-current').textContent=s+(detail?'\n'+detail:'');}
-async function pollLocal(){if(!maintenanceCode||localPoll)return;localPoll=true;try{const r=await fetch('http://127.0.0.1:18767/events',{method:'POST',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(5000),headers:{'Content-Type':'application/json','X-OR-Maintenance':maintenanceCode},body:JSON.stringify({owner,after:localCursor})});if(!r.ok)throw Error('Local activity HTTP '+r.status);const data=await r.json();if(data.cursor<localCursor)localCursor=0;for(const e of data.events||[])logActivity('[local] '+e.message);localCursor=data.cursor;const running=data.active;$('#activity-local').textContent=running?'Local: '+running:'';if(running)logActivity('[local] '+running,'local-active');}catch(e){logActivity('Local activity unavailable: '+e.message,'local-poll-error');}finally{localPoll=false;}}
+function status(s,detail=''){const a=$('#status'),b=$('#detail');if(a.textContent!==s)a.textContent=s;if(b.textContent!==detail)b.textContent=detail;$('#activity-current').textContent=s+(detail?'\n'+detail:'');paintOverall();}
+let currentWork=null;
+function paintOverall(){const el=$('#overall-progress-label');if(!el)return;el.hidden=progress.hidden;el.textContent=progress.hasAttribute('value')?`Overall · ${progress.value.toLocaleString()} / ${progress.max.toLocaleString()} ${currentWork?.mode==='audit'?'repository checks settled or reused':'files fully verified'}`:'Overall · preparing work (total not yet known)';}
+function beginWork(repo,total,mode='save'){currentWork={repo,total,processed:0,checkpoint:0,mode};const box=$('#current-work');box.hidden=false;paintWork('Preparing repository');}
+function paintWork(stage,indeterminate=false){if(!currentWork?.repo)return;const {repo,total,processed,checkpoint}=currentWork;const bar=$('#current-progress');bar.max=Math.max(1,total);if(indeterminate)bar.removeAttribute('value');else bar.value=processed;$('#current-progress-label').textContent=`${repo} · ${stage} · ${processed.toLocaleString()} / ${total.toLocaleString()} files processed`;$('#checkpoint-progress').textContent=`Verified remote checkpoint: ${checkpoint.toLocaleString()} / ${total.toLocaleString()} files · overall bar advances after verified remote batches`;}
+function browserProgress(event){if(!currentWork||event.repo!==currentWork.repo)return;const {stage,processed,checkpoint,path}=event;if(Number.isInteger(processed))currentWork.processed=Math.min(currentWork.total,Math.max(currentWork.processed,processed));if(Number.isInteger(checkpoint))currentWork.checkpoint=Math.min(currentWork.total,Math.max(currentWork.checkpoint,checkpoint));paintWork(stage+(path?' · '+path:''));logActivity(`${event.repo} · ${stage}${path?' · '+path:''} · ${currentWork.processed}/${currentWork.total} processed · ${currentWork.checkpoint} verified`);}
 
-function buttons(){save.disabled=busy||!owner||!dirty.size;verify.disabled=busy||!owner||!comics.length;audit.disabled=busy||!owner||!comics.length;$('#resume-audit').disabled=busy||!owner||!comics.length;cancel.disabled=!busy;}
+// Separate durable evidence from the audit's current-findings table. A receipt
+// is not independent verification. Never persist credentials or request bodies.
+const changes=[];let changeStorageError=false;
+const changeKey=()=>`or-diagnostic-changes-v1:${owner}`;
+function loadChanges(){try{const old=JSON.parse(localStorage.getItem(changeKey())||'[]');if(Array.isArray(old))changes.splice(0,changes.length,...old.slice(-500));}catch{changeStorageError=true;}}
+function addChange(item){changes.push({time:new Date().toISOString(),...item});if(changes.length>500)changes.shift();try{localStorage.setItem(changeKey(),JSON.stringify(changes));}catch{changeStorageError=true;}if($('#changes-dialog').open)paintChanges();}
+function downloadJSON(name,data){const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+function paintChanges(){$('#changes-lines').textContent=changes.length?changes.slice().reverse().map(x=>`${x.time} | ${x.repo||'—'} | ${x.operation} | ${x.state}\n${x.reason||''}${x.before?'\nBefore: '+JSON.stringify(x.before):''}${x.after?'\nAfter: '+JSON.stringify(x.after):''}${x.error?'\nError: '+x.error:''}`).join('\n\n'):'No operation evidence recorded since this patch was installed.';$('#changes-note').textContent=changeStorageError?'Browser storage unavailable; export evidence before closing.':'Last 500 events in this browser. Earlier operations are not reconstructed from a current clean report.';}
+$('#changes-open').onclick=()=>{paintChanges();$('#changes-dialog').showModal();};$('#changes-close').onclick=()=>$('#changes-dialog').close();$('#changes-export').onclick=()=>downloadJSON('open-reader-change-evidence.json',{owner,events:changes,storageWarning:changeStorageError});
+let liveReport=null;
+$('#live-open').onclick=()=>{const q=$('#search').value.trim().toLowerCase(),sel=$('#live-comic');sel.replaceChildren();for(const c of comics){const o=document.createElement('option');o.value=c.slug;o.textContent=c.title;sel.append(o);}const matching=comics.filter(c=>(c.title+' '+c.slug).toLowerCase().includes(q));if(q&&matching.length===1)sel.value=matching[0].slug;$('#live-dialog').showModal();};
+$('#live-close').onclick=()=>$('#live-dialog').close();$('#live-export').onclick=()=>{if(liveReport)downloadJSON('open-reader-live-verification.json',liveReport);};
+async function liveVerification(){
+ if(busy)return;const c=comics.find(x=>x.slug===$('#live-comic').value);if(!c)return;busy=true;stopped=false;render();$('#live-start').disabled=true;$('#live-export').disabled=true;
+ const report={started:new Date().toISOString(),comic:c.slug,scope:'Sampled live reader image integrity and scoped GitHub metadata; no archive writes; not a full audit',reader:[],repositories:[],errors:[]};liveReport=report;
+ const paint=()=>{$('#live-lines').textContent=JSON.stringify(report,null,2);};paint();
+ const get=async url=>{const r=await quotaFetch(url,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(45000)});if(!r.ok)throw Error('HTTP '+r.status+(r.headers.get('Retry-After')?' · retry-after '+r.headers.get('Retry-After'):''));return r.json();};
+ const acquire=async repo=>{const r=await quotaFetch('/api/encrypt/token',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:c.slug,repo,write:false}),signal:AbortSignal.timeout(45000)});if(!r.ok)throw Error('Read authorization HTTP '+r.status+(r.headers.get('Retry-After')?' · retry-after '+r.headers.get('Retry-After'):''));return r.json();};
+ const git=new GitArchive(owner,acquire,{fetcher:quotaFetch,stopped:()=>stopped,maxReadCooldowns:0});
+ try{
+  const manifest=await get('/comics/'+encodeURIComponent(c.slug)+'/manifest.json');const {total,samples}=readerSamples(manifest,6);report.totalReaderPages=total;report.sampledReaderPages=samples.length;paint();if(!samples.length)throw Error('No reader pages available to sample');
+  for(const sample of samples){if(stopped)break;const item={chapter:sample.chapter,page:sample.page};try{Object.assign(item,await verifyReaderPage(sample,{origin:location.origin,fetcher:quotaFetch,digest}),{state:'verified'});}catch(e){item.state='failed';item.error=cleanLog(e.message);}report.reader.push(item);paint();}
+  if(!stopped){const files=await plan(c);const repos=[...new Set(files.map(f=>f.repo))];report.totalRepositories=repos.length;const chosen=sampleOrdered(repos,3);report.sampledRepositories=chosen.length;for(const repo of chosen){if(stopped)break;const item={repo};try{const snap=await repositorySnapshot(git,repo);const commit=await (await git.request(git.url(repo,'/git/commits/'+snap.head))).json();if(commit.sha!==snap.head||commit.tree?.sha!==snap.tree)throw Error('Current commit identity mismatch');Object.assign(item,{...snap,commitMessage:cleanLog(String(commit.message||'').slice(0,1000)),parents:commit.parents?.length??null,state:'metadata verified'});}catch(e){item.state='failed';item.error=cleanLog(e.message);}report.repositories.push(item);paint();}}
+ }catch(e){report.errors.push(cleanLog(e.message));}finally{git.clearCredentials();report.finished=new Date().toISOString();report.outcome=stopped?'stopped':report.errors.length||report.reader.some(x=>x.state!=='verified')||report.repositories.some(x=>x.state!=='metadata verified')||!report.reader.length||!report.repositories.length?'incomplete or failed':'sampled checks passed';paint();$('#live-export').disabled=false;$('#live-start').disabled=false;busy=false;render();}
+}
+$('#live-start').onclick=()=>liveVerification().catch(e=>status('Live verification failed',e.message));
+
+function buttons(){$('#live-open').disabled=busy||!owner||!comics.length;save.disabled=busy||!owner||!dirty.size;verify.disabled=busy||!owner||!comics.length;audit.disabled=busy||!owner||!comics.length;$('#resume-audit').disabled=busy||!owner||!comics.length;cancel.disabled=!busy;}
 function stateText(slug){const s=states.get(slug);return dirty.has(slug)?'Unsaved · '+(desired.get(slug)?'encode':'restore'):!s?(desired.get(slug)?'Encoded at upload · not reverified':'Not yet verified'):s.status==='pending'?'Interrupted · '+(s.desired?'encode':'restore'):s.status==='mixed'?'Mixed storage · verify/choose':s.desired?'Encoded · last verified':'Original · last verified';}
 function render(){const q=$('#search').value.trim().toLowerCase();grid.replaceChildren();for(const c of comics.filter(c=>(c.title+' '+c.slug).toLowerCase().includes(q))){const label=document.createElement('label');label.className='comic'+(desired.get(c.slug)?' selected':'');const cover=document.createElement('img');cover.alt='';cover.loading='lazy';cover.decoding='async';cover.hidden=true;const rev=artwork.get(c.slug);if(rev){cover.hidden=false;cover.onload=()=>{cover.hidden=false;label.classList.add('has-art');};cover.onerror=()=>{cover.hidden=true;label.classList.remove('has-art');};cover.src='/api/comic-artwork/'+encodeURIComponent(c.slug)+'?v='+encodeURIComponent(rev);}const shade=document.createElement('span');shade.className='shade';shade.setAttribute('aria-hidden','true');const box=document.createElement('input');box.type='checkbox';box.className='selection';box.setAttribute('aria-label','Encode '+c.title);box.checked=!!desired.get(c.slug);box.indeterminate=states.get(c.slug)?.status==='mixed'&&!dirty.has(c.slug);box.disabled=busy;const info=document.createElement('div');info.className='cover-label';const title=document.createElement('b');title.textContent=c.title;const meta=document.createElement('small');meta.textContent=`${c.chapters} chapters · ${stateText(c.slug)}`;info.append(title,meta);label.append(cover,shade,box,info);box.onchange=()=>{desired.set(c.slug,box.checked);dirty.add(c.slug);label.classList.toggle('selected',box.checked);meta.textContent=`${c.chapters} chapters · ${stateText(c.slug)}`;buttons();};grid.append(label);}buttons();}
-async function init(){const [native,manual,configuration,stored]=await Promise.all([site('/library.json'),site('/api/manual-library'),site('/api/encrypt/config'),site('/api/encrypt/state')]);owner=configuration.owner;const merged=new Map((native.comics||[]).map(c=>[c.slug,c]));for(const c of manual.comics||[])if(!merged.has(c.slug))merged.set(c.slug,c);comics=[...merged.values()];for(const c of comics)if(c.storage_default===true)desired.set(c.slug,true);for(const s of stored.states||[]){states.set(s.slug,s);desired.set(s.slug,!!s.desired);if(s.status==='pending')dirty.add(s.slug);}render();status(`${comics.length} comics loaded.`,dirty.size?'Interrupted jobs can resume by pressing Save.':'');site('/api/comic-artwork').then(x=>{artwork=new Map((x.covers||[]).map(c=>[c.slug,c.revision]));render();}).catch(()=>{});}
-async function plan(c){const slug=c.slug;if(/^import-[a-f0-9]{32}$/.test(slug))return safePlan(slug,(await site('/api/encrypt/manual-plan/'+slug)).files);const [manifest,overrides]=await Promise.all([site('/api/encrypt/manifest/'+slug),site('/api/encrypt/overrides/'+slug)]);return nativePlan(slug,manifest,overrides.files);}
+async function init(){const [native,manual,configuration,stored]=await Promise.all([site('/library.json'),site('/api/manual-library'),site('/api/encrypt/config'),site('/api/encrypt/state')]);owner=configuration.owner;loadChanges();const merged=new Map((native.comics||[]).map(c=>[c.slug,c]));for(const c of manual.comics||[])if(!merged.has(c.slug))merged.set(c.slug,c);comics=[...merged.values()];for(const c of comics)if(c.storage_default===true)desired.set(c.slug,true);for(const s of stored.states||[]){states.set(s.slug,s);desired.set(s.slug,!!s.desired);if(s.status==='pending')dirty.add(s.slug);}render();status(`${comics.length} comics loaded.`,dirty.size?'Interrupted jobs can resume by pressing Save.':'');site('/api/comic-artwork').then(x=>{artwork=new Map((x.covers||[]).map(c=>[c.slug,c.revision]));render();}).catch(()=>{});}
+async function plan(c,requireStreaming=false){const slug=c.slug;if(/^import-[a-f0-9]{32}$/.test(slug))return safePlan(slug,(await site('/api/encrypt/manual-plan/'+slug)).files);const [manifest,overrides]=await Promise.all([site('/api/encrypt/manifest/'+slug),site('/api/encrypt/overrides/'+slug)]);if(requireStreaming&&manifest.chapters.some(ch=>ch.images.some(im=>!im.placeholder&&!im.github||!im.placeholder&&!String(im.url||'').startsWith('/api/github-image/'))))throw Error('Comic must use the GitHub streaming reader before conversion');return nativePlan(slug,manifest,overrides.files);}
 async function record(c,flag,state,fingerprint){const value={slug:c.slug,desired:flag,status:state,fingerprint};await site('/api/encrypt/state',value);states.set(c.slug,{...value,desired:flag?1:0});}
-async function maintenance(operation,data={}){
- if(!maintenanceCode){if(pairingCancelled)throw Error('Local maintenance pairing declined for this run');maintenanceCode=prompt('Enter the pairing code from python -m reusable.repository_maintenance. This authorizes local, lease-protected Git history compaction for dedicated archive volumes.')||'';if(!maintenanceCode){pairingCancelled=true;throw Error('Local maintenance pairing required');}localCursor=0;}
- logActivity(`Local ${operation} started${data.repo?' · '+data.repo:''}`);const watcher=setInterval(pollLocal,2000);void pollLocal();let r;try{r=await fetch('http://127.0.0.1:18767/'+operation,{method:'POST',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/json','X-OR-Maintenance':maintenanceCode},body:JSON.stringify({owner,...data})});}catch(e){logActivity('Local connection failed: '+e.message);throw Error('Local maintenance connection interrupted; check terminal and remote state before retrying');}finally{clearInterval(watcher);void pollLocal();}
- if(!r.ok){const detail=await r.json().catch(()=>({}));if(r.status===403)maintenanceCode='';logActivity(`Local ${operation} HTTP ${r.status}: ${detail.error||'request rejected'}`);throw Error(detail.error||'Local maintenance HTTP '+r.status);}
- const receipt=await r.json();if(operation==='health'&&receipt.protocol!==MAINTENANCE_PROTOCOL){maintenanceCode='';throw Error('Outdated local maintenance service. Stop it, restart python -m reusable.repository_maintenance, then pair again. No audit started.');}logActivity(`Local ${operation} completed${data.repo?' · '+data.repo:''}`);return receipt;
-}
-async function run(mode){if(busy)return;const resumeOnly=mode==='resume';if(resumeOnly)mode='audit';const selected=comics.filter(c=>mode==='verify'||mode==='audit'||dirty.has(c.slug));if(!selected.length)return;busy=true;stopped=false;pairingCancelled=false;activityLast.clear();logActivity('Starting '+mode);progress.hidden=false;progress.removeAttribute('value');render();let complete=0,total=0,failures=[];$('#audit-results').hidden=true;
- let activeSlug='',repairPending=false,auditAuthFailed=false,repairBlocked=false;let phaseReport=(repo,text)=>{logActivity((repo?repo+': ':'')+text,repo||'global');status(text);};
+function historyAdvisory(s){return /^(Obsolete reachable blobs|Multiple archive commits|History repair requires|Accumulated reachable history exceeds 700 MiB)/.test(s);}
+async function run(mode){if(busy)return;const resumeOnly=mode==='resume';if(resumeOnly)mode='audit';const selected=comics.filter(c=>mode==='verify'||mode==='audit'||dirty.has(c.slug));if(!selected.length)return;busy=true;stopped=false;currentWork=mode==='audit'?{mode:'audit'}:null;$('#current-work').hidden=true;activityLast.clear();logActivity('Starting '+mode);progress.hidden=false;progress.removeAttribute('value');render();let complete=0,total=0,failures=[];$('#audit-results').hidden=true;
+ let activeSlug='',auditAuthFailed=false;const warnings=[];let phaseReport=(repo,text)=>{logActivity((repo?repo+': ':'')+text,repo||'global');status(text);if(currentWork?.repo===repo)paintWork(text);};
  const shouldStop=()=>stopped||auditAuthFailed;
  const auditScopes=new Map();
  let auditHeartbeat=null;
@@ -46,38 +74,31 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume';if(resu
  const acquire=async repo=>{phaseReport(repo,'Requesting repository-scoped GitHub App authorization');const response=await retryAuthorization(()=>limited(()=>{if(shouldStop())throw Error('Stopped');return auditFetch('/api/encrypt/token',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:auditScopes.get(repo)||activeSlug,repo,write:mode==='save'})});},s=>phaseReport(repo,s),{stage:'Authorizing existing GitHub App',retryServer:false,stopped:shouldStop,maxCooldowns:mode==='audit'?6:Infinity,pause:async ms=>{if(shouldStop())throw Error('Stopped');await new Promise(r=>setTimeout(r,ms));}}),{pause:ms=>new Promise(r=>setTimeout(r,ms)),report:s=>phaseReport(repo,s),stopped:shouldStop,attempts:mode==='audit'?3:6});if(!response.ok){const e=Error((await response.json().catch(()=>({}))).error||'GitHub App authorization HTTP '+response.status);e.status=response.status;e.authFailure=true;throw e;}phaseReport(repo,'GitHub App authorization succeeded');return response.json();};
  const git=new GitArchive(owner,acquire,{report:(s,repo)=>phaseReport(repo,s),stopped:shouldStop,fetcher:auditFetch,maxReadCooldowns:mode==='audit'?6:Infinity});
  try{
-  if(mode==='audit'){
-   // Fail before any expensive remote scan if the service is old or absent.
-   try{status('Checking local maintenance service');await maintenance('health');}catch(e){failures.push(e.message);status('Audit not started',e.message);return;}
-   const pendingKey='or-volume-repair-pending:'+owner;let pending=null;try{pending=JSON.parse(localStorage.getItem(pendingKey)||'null')}catch{}if(pending&&!stopped){try{const state=await maintenance('pending',{repo:pending.repo});if(!state.exists){localStorage.removeItem(pendingKey);logActivity('Discarded stale browser-only plan for '+pending.repo+'; no local transaction journal exists');}else{status('Resuming '+pending.repo,'Completing saved capacity transaction');await maintenance('redistribute',pending);localStorage.removeItem(pendingKey);}}catch(e){repairPending=true;failures.push(pending.repo+': pending repair: '+e.message);}}
-  }
-  const jobs=[];for(const c of selected){if(stopped)break;try{status('Preparing '+c.title,`${jobs.length+failures.length} / ${selected.length} comics mapped`);const files=await plan(c);if(!files.length)throw Error('No indexed source files');const fingerprint=mode==='audit'?'':await digest(te.encode(JSON.stringify(files)));jobs.push({c,files,fingerprint});total+=files.length;}catch(e){failures.push(c.title+': '+e.message);}}
+  const jobs=[];for(const c of selected){if(stopped)break;try{status('Preparing '+c.title,`${jobs.length+failures.length} / ${selected.length} comics mapped`);const files=await plan(c,mode==='save');if(!files.length)throw Error('No indexed source files');const fingerprint=mode==='audit'?'':await digest(te.encode(JSON.stringify(files)));jobs.push({c,files,fingerprint});total+=files.length;}catch(e){failures.push(c.title+': '+e.message);}}
   if(mode==='audit'){
    const repositories=new Map();for(const {c,files} of jobs)for(const f of files){let r=repositories.get(f.repo);if(!r){r={slug:c.slug,paths:new Set()};repositories.set(f.repo,r);}r.paths.add(f.path);}
    for(const [repo,r] of repositories)auditScopes.set(repo,r.slug);
-   total=repositories.size;progress.max=Math.max(1,total);progress.value=0;const results=[];let attempted=0;
+   total=repositories.size;progress.max=Math.max(1,total);progress.value=0;paintOverall();const results=[];let attempted=0;
    const objects=metadataCache(owner),summaries=metadataCache(owner+':summary-v4');
    const cache={async get(repo){try{const saved=JSON.parse(localStorage.getItem('or-history-v4:'+owner+':'+repo)||'null');if(saved)return saved;}catch{}return summaries.get(repo);},async set(repo,value){try{localStorage.setItem('or-history-v4:'+owner+':'+repo,JSON.stringify(value));return;}catch{}await summaries.set(repo,value);}};
    // Keep independent readers busy even if one repository has a long history.
    // Finish the read wave before any write, and audit newly allocated volumes
    // in the next wave. Progress counts settled metadata checks, not estimates.
-   const seen=new Set(),active=new Map();let fatal=false,scanned=0,repairStage='',repairStarted=0,previouslyClean=0;
+   const seen=new Set(),active=new Map();let fatal=false,scanned=0,previouslyClean=0;
    // Resume is not a fresh certification: skip only previously clean cached
    // entries with the same index fingerprint; all remaining entries are checked
    // against fresh refs before any existing repair workflow is invoked.
    if(resumeOnly){const legacy=metadataCache(owner+':summary-v3');for(const [repo,r] of repositories){let prior=await cache.get(repo);if(!prior){try{prior=JSON.parse(localStorage.getItem('or-history-v2:'+owner+':'+repo)||'null')}catch{}if(!prior)prior=await legacy.get(repo);}
     const previous=await previouslyCleanSummary(repo,r.paths,prior);if(!previous)continue;
     seen.add(repo);previouslyClean++;results.push(previous);
-   }scanned=previouslyClean;progress.value=scanned;logActivity(`Resume: ${previouslyClean} previously clean repositories skipped; not newly verified`);}
-   const blockRepair=e=>{if(/snapshot tree mismatch|cached snapshot identity|outdated local maintenance|local maintenance connection interrupted/i.test(e.message)){repairBlocked=true;failures.push('Further repairs paused: '+e.message);logActivity('Repair safety circuit opened: '+e.message);}};
+   }scanned=previouslyClean;progress.value=scanned;paintOverall();logActivity(`Resume: ${previouslyClean} previously clean repositories skipped; not newly verified`);}
    const tick=()=>{
-    if(repairStage){logActivity(repairStage,'repair');status(repairStage,`${scanned} / ${total} metadata checks · ${attempted} processed · ${Math.floor((Date.now()-repairStarted)/1000)}s in repair/verification`);return;}
     if(!active.size)return;
     const text=[...active].map(([name,v])=>`${name}: ${v.phase} (${Math.floor((Date.now()-v.started)/1000)}s)`).join(' | ');
     status(`Checking repositories · ${scanned} / ${total}`,text);
    };
    auditHeartbeat=setInterval(tick,1000);
-   const phase=(repo,text)=>{const v=active.get(repo);if(v)v.phase=text;logActivity((repo?repo+': ':'')+text,repo||'global');if(active.size||repairStage)tick();else status(text);};phaseReport=phase;
+   const phase=(repo,text)=>{const v=active.get(repo);if(v)v.phase=text;logActivity((repo?repo+': ':'')+text,repo||'global');if(active.size)tick();else status(text);};phaseReport=phase;
    while(!stopped&&!fatal){
     const batch=[...repositories.entries()].filter(([repo])=>!seen.has(repo));
     if(!batch.length)break;
@@ -85,49 +106,62 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume';if(resu
      stopped:shouldStop,
      onStart:([repo],round)=>{active.set(repo,{phase:round?'Retrying repository metadata':'Authorizing GitHub App',started:Date.now()});phase(repo,round?'Retry wave '+(round+1):'Starting repository check');},
      onDeferred:([repo],error,round)=>{active.delete(repo);logActivity(`${repo}: deferred (${error.message}); retry wave ${round+1}`);status('Repository check deferred',`${repo}: ${error.message} · retry wave ${round} pending`);tick();},
-     onSettled:([repo],entry)=>{active.delete(repo);logActivity(`${repo}: ${entry.error?'failed: '+entry.error.message:entry.result.cached?'cached history verified':'history scan completed'}`);seen.add(repo);if(entry.error?.status===401)auditAuthFailed=true;scanned++;progress.value=scanned;tick();},
+     onSettled:([repo],entry)=>{active.delete(repo);logActivity(`${repo}: ${entry.error?'failed: '+entry.error.message:entry.result.cached?'cached history verified':'history scan completed'}`);seen.add(repo);if(entry.error?.status===401)auditAuthFailed=true;scanned++;progress.value=scanned;paintOverall();tick();},
      report:text=>{logActivity(text,'wave');status(`Checking repositories · ${scanned} / ${total}`,text);}
     });
     fatal=auditAuthFailed;
     for(const {item:[repo,r],error,result:initial} of checked){
      if(error){failures.push(repo+': '+error.message);attempted++;continue;}
-     let result=initial;
-     if(!fatal&&!repairBlocked){
-    if(result.redistributionCandidate&&!stopped&&!repairPending){try{repairStage='Redistributing '+repo;repairStarted=Date.now();tick();const repairPlan={repo,branch:result.branch,head:result.head,tree:result.tree};const pendingKey='or-volume-repair-pending:'+owner;try{localStorage.setItem(pendingKey,JSON.stringify(repairPlan))}catch{}const receipt=await maintenance('redistribute',repairPlan);try{localStorage.removeItem(pendingKey)}catch{};for(const [path,dest] of Object.entries(receipt.moves)){r.paths.delete(path);let target=repositories.get(dest);if(!target){target={slug:r.slug,paths:new Set()};repositories.set(dest,target);auditScopes.set(dest,r.slug);}target.paths.add(path);}total=repositories.size;progress.max=Math.max(1,total);result=await auditRepository(git,repo,r.paths,{history:true,cache,objects,report:s=>{logActivity('Verifying '+repo+': '+s,repo);status('Verifying '+repo,s);}});result.redistributed=receipt.relocated;result.repaired=true;}catch(e){repairPending=true;blockRepair(e);result.issues.push('Redistribution not completed: '+e.message);}}
-    if(result.compactionCandidate&&!stopped&&!repairBlocked){try{repairStage='Compacting '+repo;repairStarted=Date.now();tick();const repaired=await maintenance('compact',{repo,branch:result.branch,head:result.head,tree:result.tree});if(repaired.tree!==result.tree||!repaired.compacted)throw Error('Compaction receipt mismatch');const prior=result;result=await auditRepository(git,repo,r.paths,{history:true,cache,objects,report:s=>{logActivity('Verifying '+repo+': '+s,repo);status('Verifying '+repo,s);}});if(result.head!==repaired.head||result.tree!==prior.tree||result.historicalOnlyBytes!==0||result.commits!==1)throw Error('Compaction not independently verified');result.repaired=true;result.beforeHistoryBytes=prior.historicalOnlyBytes;}catch(e){blockRepair(e);result.issues.push('Repair not completed: '+e.message);}}
-     }
-     if(repairBlocked&&!result.repaired&&(result.compactionCandidate||result.redistributionCandidate)&&!result.issues.some(x=>x.includes('not completed:')))result.issues.push('Repair deferred after safety failure; resume when corrected');
-     repairStage='';results.push(result);complete++;attempted++;
-     status('Repository checks · '+scanned+' / '+total,`${attempted} repositories processed · ${results.filter(r=>r.repaired).length} repaired`);
+     const result=initial;results.push(result);complete++;attempted++;
+     status('Repository checks · '+scanned+' / '+total,`${attempted} repositories processed`);
     }
    }
    showAudit(results,failures,total,stopped);return;
   }
-  progress.max=Math.max(1,total);progress.value=0;
-  for(const {c,files,fingerprint} of jobs){if(stopped)break;activeSlug=c.slug;const target=!!desired.get(c.slug);let encrypted=0,verified=0;try{
-    // Check ownership, private visibility and repository access for every
-    // volume before touching any file of this comic.
-    for(const repo of new Set(files.map(f=>f.repo)))await git.repo(repo);
-    if(mode==='save')await record(c,target,'pending',fingerprint);
+  progress.max=Math.max(1,total);progress.value=0;paintOverall();
+  for(const {c,files:initialFiles,fingerprint:initialFingerprint} of jobs){if(stopped)break;activeSlug=c.slug;const target=!!desired.get(c.slug);let encrypted=0,verified=0,files=initialFiles,fingerprint=initialFingerprint;try{
     if(mode==='save'){
+      await record(c,target,'pending',fingerprint);
       const groups=new Map();for(const row of files){if(!groups.has(row.repo))groups.set(row.repo,[]);groups.get(row.repo).push(row);}
-      if([...groups.keys()].some(repo=>repo!=='open-reader'))await maintenance('health');
-      for(const [repo,rows] of groups){if(stopped)throw Error('Stopped');status(`${target?'Encoding':'Restoring'} ${c.title}`,`${verified} / ${files.length} · ${repo} · verifying volume`);
-       if(repo!=='open-reader'){
-        const snap=await repositorySnapshot(git,repo);if(snap.refs!==1)throw Error('History rewrite refused: additional branches or tags in '+repo);
-        const receipt=await maintenance('convert',{...snap,rows:rows.map(({path,sha})=>({path,sha})),desired:target});
-        if(receipt.processed!==rows.length)throw Error('Conversion receipt count mismatch');
-        const actual=await repositorySnapshot(git,repo);if(actual.head!==receipt.head||actual.tree!==receipt.tree)throw Error('Remote snapshot verification failed');
-       }else{await git.processBatch(rows,target);}
-       verified+=rows.length;complete+=rows.length;progress.value=complete;
+      const checkpoints=metadataCache(owner+':browser-save-v1'),objects=metadataCache(owner);
+      for(const [repo,rows] of groups){
+       if(stopped)throw Error('Stopped');beginWork(repo,rows.length);
+       status(`Preparing ${c.title}`,repo+' · checking repository capacity');
+       const before=await auditRepository(git,repo,new Set(rows.map(r=>r.path)),{history:true,objects,report:t=>{logActivity(repo+': '+t,repo);paintWork(t);}});
+       const hardIssues=before.issues.filter(x=>!historyAdvisory(x));
+       if(hardIssues.length)throw Error(repo+': capacity check blocked changes: '+hardIssues.join('; '));
+       if(before.reachableBlobBytes+before.liveBytes>=AUDIT_LIMITS.repoBytes)throw Error(repo+': insufficient measured history headroom for a normal commit');
+       const key=c.slug+':'+repo,hash=await digest(te.encode(JSON.stringify([target,rows])));let actual=await repositorySnapshot(git,repo);
+       if(actual.head!==before.head||actual.tree!==before.tree)throw Error('Repository changed during capacity check; retry');
+       const prior=await checkpoints.get(key);let offset=0;
+       if(prior?.fingerprint===hash&&prior.head===actual.head&&prior.tree===actual.tree&&Number.isInteger(prior.done)&&prior.done>=0&&prior.done<=rows.length){offset=prior.done;complete+=offset;progress.value=complete;paintOverall();browserProgress({repo,stage:'Verified checkpoint resumed',processed:offset,checkpoint:offset});}
+       const startSnapshot=actual;
+       addChange({repo,operation:'browser save',state:'started',reason:'Verified archive update through GitHub App; existing history preserved',before:snapshotEvidence(actual)});
+       while(offset<rows.length){
+        if(stopped)throw Error('Stopped');
+        const base=offset,batch=rows.slice(base,base+32);
+        const receipt=await git.processBatch(batch,target,{expected:actual,onProgress:e=>browserProgress({...e,repo,processed:base+(e.processed||0),checkpoint:base+(e.checkpoint||0)})});
+        actual=receipt.snapshot;offset+=batch.length;
+        await checkpoints.set(key,{fingerprint:hash,head:actual.head,tree:actual.tree,done:offset});
+        browserProgress({repo,stage:'Remote batch verified',processed:offset,checkpoint:offset});
+        addChange({repo,operation:'browser save batch',state:'remote verified',reason:`${offset}/${rows.length} files checked`,before:snapshotEvidence(receipt.before),after:snapshotEvidence(actual)});
+        complete+=batch.length;progress.value=complete;paintOverall();
+       }
+       paintWork('Post-save capacity audit');const measured=await auditRepository(git,repo,new Set(rows.map(r=>r.path)),{history:true,objects,report:t=>{logActivity(repo+': '+t,repo);paintWork(t);}});
+       if(measured.head!==actual.head||measured.tree!==actual.tree)throw Error('Repository changed during post-save audit');
+       const unresolved=measured.issues.filter(x=>!historyAdvisory(x));
+       addChange({repo,operation:'post-save audit',state:measured.issues.length?'findings remain':'capacity check passed',reason:measured.issues.join('; ')||'Measured repository limits passed',before:snapshotEvidence(startSnapshot),after:snapshotEvidence(measured)});
+       if(unresolved.length)throw Error(repo+': post-save capacity issues: '+unresolved.join('; '));
+       if(measured.issues.length){const note=repo+': '+measured.issues.join('; ');warnings.push(note);logActivity('Capacity advisory: '+note);}
+       verified+=rows.length;paintOverall();paintWork('Repository verified');
       }
-    }else{for(const row of files){if(stopped)throw Error('Stopped');status(`Verifying ${c.title}`,`${verified+1} / ${files.length} · ${row.repo}/${row.path}`);if(await git.process(row,null))encrypted++;verified++;complete++;progress.value=complete;}}
-    if(mode==='save'){const latest=await plan(c);if(await digest(te.encode(JSON.stringify(latest)))!==fingerprint)throw Error('Comic catalog changed during migration; save again to reconcile new files');await record(c,target,'verified',fingerprint);dirty.delete(c.slug);}
+    }else{for(const row of files){if(stopped)throw Error('Stopped');status(`Verifying ${c.title}`,`${verified+1} / ${files.length} · ${row.repo}/${row.path}`);logActivity(`Reading and hashing ${row.repo}/${row.path}`);if(await git.process(row,null))encrypted++;verified++;complete++;progress.value=complete;paintOverall();}}
+    if(mode==='save'){const latest=await plan(c,true);if(await digest(te.encode(JSON.stringify(latest)))!==fingerprint)throw Error('Comic catalog changed during migration; save again to reconcile new files');await record(c,target,'verified',fingerprint);dirty.delete(c.slug);}
     else {const all=encrypted===files.length,none=encrypted===0;await record(c,all,all||none?'verified':'mixed',fingerprint);desired.set(c.slug,all);dirty.delete(c.slug);}
-   }catch(e){failures.push(c.title+': '+e.message);if(mode==='save')dirty.add(c.slug);if(e.status===401||e.authFailure)break;}
+   }catch(e){failures.push(c.title+': '+e.message);logActivity(c.title+': '+e.message);if(mode==='save'){dirty.add(c.slug);paintWork('Paused or failed — '+e.message);}if(e.status===401||e.authFailure)break;}
    render();
   }
- }finally{logActivity(`${mode} finished · ${complete} completed · ${failures.length} errors${stopped?' · stopped':''}`);if(auditHeartbeat!==null)clearInterval(auditHeartbeat);busy=false;git.clearCredentials();render();const heading=stopped?'Stopped; verified commits retained.':failures.length?'Completed with errors.':'All selected work verified.';if(mode!=='audit')status(heading,`${complete} / ${total} source files verified.${failures.length?' '+failures.join(' | '):''}`);else if($('#audit-results').hidden)status('Repository audit did not finish.',failures.join(' | '));}
+ }finally{logActivity(`${mode} finished · ${complete} completed · ${failures.length} errors${stopped?' · stopped':''}`);if(auditHeartbeat!==null)clearInterval(auditHeartbeat);busy=false;git.clearCredentials();render();const heading=stopped?'Stopped; verified commits retained.':failures.length?'Completed with errors.':warnings.length?'Save verified; history advisories remain.':'All selected work verified.';if(mode!=='audit')status(heading,`${complete} / ${total} source files verified.${failures.length?' '+failures.join(' | '):''}${warnings.length?' History advisories: '+warnings.join(' | '):''}`);else if($('#audit-results').hidden)status('Repository audit did not finish.',failures.join(' | '));}
 }
 async function start(mode){if(navigator.locks){await navigator.locks.request('open-reader-encrypt-migration',{ifAvailable:true},async lock=>{if(!lock){status('A migration is already running in another tab.');return;}await run(mode);});}else await run(mode);}
 $('#search').oninput=render;save.onclick=()=>start('save').catch(e=>status(e.message));verify.onclick=()=>start('verify').catch(e=>status(e.message));audit.onclick=()=>start('audit').catch(e=>status(e.message));$('#resume-audit').onclick=()=>start('resume').catch(e=>status(e.message));cancel.onclick=()=>{stopped=true;cancel.disabled=true;status('Stopping after current request…');};window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
@@ -137,9 +171,10 @@ function showAudit(results,failures,total,stopped){
  const el=$('#audit-results'),body=$('#audit-body'),flagged=results.filter(r=>r.issues.length),prior=results.filter(r=>r.previouslyClean).length,fresh=results.length-prior;body.replaceChildren();
  const mib=n=>(n/1024**2).toFixed(1)+' MiB';
  for(const r of results.slice().sort((a,b)=>b.issues.length-a.issues.length||b.reportedBytes-a.reportedBytes)){
-  const tr=document.createElement('tr');for(const value of [r.repo,mib(r.reportedBytes),mib(r.liveBytes),mib(r.reachableBlobBytes),mib(r.historicalOnlyBytes),String(r.commits),String(r.files),String(r.indexed),(r.redistributed?`Redistributed ${r.redistributed} panels; `:r.repaired?'History compacted; ':'')+(r.previouslyClean?'Previously clean · not rechecked':r.issues.join('; ')||'No measured issue')]){const td=document.createElement('td');td.textContent=value;tr.append(td);}body.append(tr);
+  const tr=document.createElement('tr');for(const value of [r.repo,mib(r.reportedBytes),mib(r.liveBytes),mib(r.reachableBlobBytes),mib(r.historicalOnlyBytes),String(r.commits),String(r.files),String(r.indexed),(r.redistributed?`Redistributed ${r.redistributed} panels; `:r.repaired?'History compacted; ':'')+(r.previouslyClean?'Previously clean · not rechecked':r.issues.join('; ')||'No measured issue')+(r.beforeRepair?.issues?.length?' | Previous findings: '+r.beforeRepair.issues.join('; '):'')]){const td=document.createElement('td');td.textContent=value;tr.append(td);}body.append(tr);
  }
- el.hidden=false;$('#audit-summary').textContent=`${fresh} newly checked / ${total} · ${prior} previously clean, not rechecked · ${results.filter(r=>r.repaired).length} repaired · ${flagged.length} flagged · ${failures.length} errors`;
+ el.hidden=false;$('#audit-summary').textContent=`${fresh} newly checked / ${total} · ${prior} previously clean, not rechecked · ${flagged.length} flagged · ${failures.length} errors`;
  $('#audit-export').onclick=()=>{const blob=new Blob([JSON.stringify({generatedAt:new Date().toISOString(),scope:'All catalog-referenced private comic repositories; all listed branches and tags; reachable unique blob metadata',results,failures,stopped,previouslyClean:prior,newlyChecked:fresh,expectedRepositories:total},null,2)],{type:'application/json'}),url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='open-reader-repository-audit.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
- status(stopped?'Audit stopped.':failures.length||results.length!==total?'Audit incomplete.':flagged.length?'Repository capacity issues found.':prior?'Resume finished; previously clean repositories not rechecked.':'No measured repository capacity issues.',`${fresh} newly checked / ${total} · ${prior} previously clean, not rechecked. Counting uses metadata only; local repairs use Git. History counts unique reachable blobs. ${failures.join(' | ')}`);
+ status(stopped?'Audit stopped.':failures.length||results.length!==total?'Audit incomplete.':flagged.length?'Repository capacity issues found.':prior?'Resume finished; previously clean repositories not rechecked.':'No measured repository capacity issues.',`${fresh} newly checked / ${total} · ${prior} previously clean, not rechecked. Counting uses metadata only. History counts unique reachable blobs. ${failures.join(' | ')}`);
 }
+

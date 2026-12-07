@@ -60,23 +60,43 @@ export class GitArchive {
  contents(row,branch){return this.url(row.repo,'/contents/'+row.path.split('/').map(encodeURIComponent).join('/')+'?ref='+encodeURIComponent(branch));}
  async meta(row,branch){const meta=await (await this.request(this.contents(row,branch),{accept:'application/vnd.github.object+json'})).json();if(meta.type!=='file'||meta.path!==row.path||!/^[a-f0-9]{40}$/.test(meta.sha||'')||!Number.isSafeInteger(meta.size)||meta.size<1)throw Error('Unexpected GitHub file metadata: '+row.path);return meta;}
  async raw(row,meta){const resp=await this.request(this.url(row.repo,'/git/blobs/'+meta.sha),{accept:'application/vnd.github.raw+json'});let bytes=new Uint8Array(await resp.arrayBuffer());if(bytes.length!==meta.size||await gitSha(bytes)!==meta.sha){let b;try{b=JSON.parse(new TextDecoder().decode(bytes))}catch{}if(b?.encoding==='base64'&&typeof b.content==='string')bytes=Uint8Array.from(atob(b.content.replace(/\s/g,'')),x=>x.charCodeAt(0));if(bytes.length!==meta.size||await gitSha(bytes)!==meta.sha)throw Error('GitHub blob readback mismatch: '+row.path);}return bytes;}
- async processBatch(rows,desired){
-  if(!rows.length)return;
+ async processBatch(rows,desired,{expected=null,onProgress=()=>{}}={}){
+  if(!rows.length)throw Error('Empty repository batch');
   const repo=rows[0].repo;if(rows.some(r=>r.repo!==repo))throw Error('Mixed repository batch');
-  const snap=await repositorySnapshot(this,repo),entries=[];
+  const snap=await repositorySnapshot(this,repo),entries=[],proof=[];
+  if(expected&&(expected.head!==snap.head||expected.tree!==snap.tree||expected.branch!==snap.branch))throw Error('Repository changed before batch; retry from verified state');
+  let processed=0;
+  const emit=(stage,path='',checkpoint=0)=>onProgress({repo,stage,path,processed,checkpoint});
   const post=async(path,body)=>(await (await this.request(this.url(repo,path),{method:'POST',body,retry:false})).json());
   for(const row of rows){
-   const meta=await this.meta(row,snap.head),bytes=await this.raw(row,meta),next=await convertStorage(bytes,row.sha,desired);
-   if(!next.changed)continue;
-   const expected=await gitSha(next.bytes),created=await post('/git/blobs',{content:b64(next.bytes),encoding:'base64'});
-   if(created.sha!==expected)throw Error('Blob creation verification failed');entries.push({path:row.path,mode:'100644',type:'blob',sha:expected});
+   emit('Reading file metadata',row.path);const meta=await this.meta(row,snap.head);
+   if(meta.size>=AUDIT_LIMITS.objectBytes)throw Error('File exceeds Git object guard: '+row.path);
+   emit('Downloading and checking Git hash',row.path);const bytes=await this.raw(row,meta);
+   emit('Checking original hash and storage format',row.path);const next=await convertStorage(bytes,row.sha,desired);
+   let sha=meta.sha;
+   if(next.changed){
+    emit('Calculating new blob hash',row.path);sha=await gitSha(next.bytes);
+    emit('Uploading verified blob',row.path);const created=await post('/git/blobs',{content:b64(next.bytes),encoding:'base64'});
+    if(created.sha!==sha)throw Error('Blob creation verification failed');
+    entries.push({path:row.path,mode:'100644',type:'blob',sha});
+   }
+   proof.push({path:row.path,sha,size:next.bytes.length});processed++;emit(next.changed?'File prepared':'File already in requested format',row.path);
   }
-  if(!entries.length)return;
-  let tree=snap.tree;for(let i=0;i<entries.length;i+=200){const t=await post('/git/trees',{base_tree:tree,tree:entries.slice(i,i+200)});if(!/^[a-f0-9]{40}$/.test(t.sha||''))throw Error('Invalid new tree');tree=t.sha;}
-  const commit=await post('/git/commits',{message:'Update verified private archive storage',tree,parents:[snap.head]});if(!/^[a-f0-9]{40}$/.test(commit.sha||''))throw Error('Invalid new commit');
-  const branchPath='/git/refs/heads/'+snap.branch.split('/').map(encodeURIComponent).join('/');
-  try{await this.request(this.url(repo,branchPath),{method:'PATCH',body:{sha:commit.sha,force:false},retry:false});}catch(e){if((await repositorySnapshot(this,repo)).head!==commit.sha)throw e;}
-  const verified=await repositorySnapshot(this,repo);if(verified.head!==commit.sha||verified.tree!==tree)throw Error('Batch commit readback failed');
+  let head=snap.head,tree=snap.tree;
+  if(entries.length){
+   emit('Constructing batch tree');
+   for(let i=0;i<entries.length;i+=200){const t=await post('/git/trees',{base_tree:tree,tree:entries.slice(i,i+200)});if(!/^[a-f0-9]{40}$/.test(t.sha||''))throw Error('Invalid new tree');tree=t.sha;}
+   emit('Creating normal commit');const commit=await post('/git/commits',{message:'Update verified private archive storage',tree,parents:[snap.head]});if(!/^[a-f0-9]{40}$/.test(commit.sha||''))throw Error('Invalid new commit');head=commit.sha;
+   const branchPath='/git/refs/heads/'+snap.branch.split('/').map(encodeURIComponent).join('/');
+   emit('Publishing commit without force');
+   try{await this.request(this.url(repo,branchPath),{method:'PATCH',body:{sha:head,force:false},retry:false});}catch(e){if((await repositorySnapshot(this,repo)).head!==head)throw e;}
+  }
+  emit('Checking published commit and tree');const verified=await repositorySnapshot(this,repo);
+  if(verified.head!==head||verified.tree!==tree)throw Error('Batch commit readback failed');
+  const found=new Map((await auditTree(this,repo,tree)).entries.map(e=>[e.path,e]));
+  for(const item of proof){const entry=found.get(item.path);if(entry?.sha!==item.sha||entry.size!==item.size||entry.type!=='blob')throw Error('Published file identity differs: '+item.path);}
+  emit('Remote checkpoint verified','',rows.length);
+  return {snapshot:verified,before:snap,processed:rows.length,changed:entries.length};
  }
  async process(row,desired){const branch=await this.repo(row.repo),meta=await this.meta(row,branch),bytes=await this.raw(row,meta);if(desired===null)return (await inspectStorage(bytes,row.sha)).encrypted;
   const next=await convertStorage(bytes,row.sha,desired);if(!next.changed)return desired;
