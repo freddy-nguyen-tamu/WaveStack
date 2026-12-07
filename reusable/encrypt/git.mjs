@@ -31,15 +31,18 @@ export function nativePlan(slug,manifest,overrides=[]){
  return safePlan(slug,files.concat(overrides));
 }
 export class GitArchive {
- constructor(owner,token,{report=()=>{},stopped=()=>false,fetcher=fetch,pause=sleep,clock=()=>Date.now()}={}){if(!/^[A-Za-z0-9-]{1,39}$/.test(owner)||!token)throw Error('GitHub account/token required');Object.assign(this,{owner,token,report,stopped,fetcher,pause,clock});this.repos=new Map();this.lastWrite=0;}
+ constructor(owner,token,{report=()=>{},stopped=()=>false,fetcher=fetch,pause=sleep,clock=()=>Date.now()}={}){if(!/^[A-Za-z0-9-]{1,39}$/.test(owner)||!token)throw Error('GitHub account/token required');Object.assign(this,{owner,token,report,stopped,fetcher,pause,clock});this.repos=new Map();this.credentials=new Map();this.lastWrite=0;}
+ clearCredentials(){this.credentials.clear();}
+ async access(repo,refresh=false){if(typeof this.token!=='function')return this.token;if(refresh)this.credentials.delete(repo);const old=this.credentials.get(repo);if(old&&Date.parse(old.expires_at)>this.clock()+120000)return old.token;const t=await this.token(repo);if(t?.owner!==this.owner||t.repo!==repo||typeof t.token!=='string'||!t.token||!Number.isFinite(Date.parse(t.expires_at))||Date.parse(t.expires_at)<=this.clock()+120000){const e=Error('Invalid scoped GitHub App credential');e.authFailure=true;throw e;}this.credentials.set(repo,t);return t.token;}
  url(repo,rest=''){return `https://api.github.com/repos/${this.owner}/${repo}${rest}`;}
  async request(url,{method='GET',body,accept='application/vnd.github+json',retry=true}={}){
-  let attempt=0;for(;;){
+  const match=new URL(url).pathname.match(/^\/repos\/([^/]+)\/([^/]+)(?:\/|$)/);if(!match||match[1]!==this.owner||new URL(url).origin!=='https://api.github.com')throw Error('Unexpected GitHub URL');const repo=match[2];let attempt=0,renewed=false;for(;;){
    if(this.stopped())throw Error('Stopped; verified commits retained');
    if(method!=='GET'){const wait=1100-(this.clock()-this.lastWrite);if(wait>0)await this.pause(wait);this.lastWrite=this.clock();}
-   let response;
-   try{response=await this.fetcher(url,{method,headers:{Authorization:'Bearer '+this.token,Accept:accept,'X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),cache:'no-store',redirect:'error',signal:AbortSignal.timeout(120000)});}catch(e){if(method!=='GET'||!retry||attempt++>=4)throw e;await this.pause(1000*2**attempt);continue;}
+   let response;const credential=await this.access(repo);
+   try{response=await this.fetcher(url,{method,headers:{Authorization:'Bearer '+credential,Accept:accept,'X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});}catch(e){if(method!=='GET'||!retry||attempt++>=4)throw e;await this.pause(1000*2**attempt);continue;}
    if(response.ok)return response;
+   if(response.status===401&&typeof this.token==='function'&&!renewed){renewed=true;await this.access(repo,true);continue;}
    const detail=await response.clone().text().catch(()=>''),retryAfter=response.headers.get('Retry-After'),remaining=response.headers.get('X-RateLimit-Remaining');
    const limited=response.status===429||response.status===403&&(retryAfter||remaining==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(detail));
    if(limited){const now=this.clock(),numeric=Number(retryAfter),date=Date.parse(retryAfter||''),reset=remaining==='0'?Number(response.headers.get('X-RateLimit-Reset'))*1000:0;
@@ -60,7 +63,7 @@ export class GitArchive {
   try{const result=await (await this.request(url,{method:'PUT',body:{message:desired?'Update private archive storage encoding':'Restore original archive bytes',content:b64(next.bytes),sha:meta.sha,branch},retry:false})).json();if(result?.content?.sha!==expected)throw Error('GitHub returned an unexpected committed blob');}catch(e){
    // A connection loss can occur after GitHub committed. Reconcile using
    // the current remote tree; never blindly repeat a mutation.
-   if(this.stopped())throw e;const current=await this.meta(row,branch);if(current.sha!==expected)throw e;
+   if(this.stopped()||e.status===401||e.authFailure)throw e;const current=await this.meta(row,branch);if(current.sha!==expected)throw e;
   }
   const readback=await this.meta(row,branch);if(readback.sha!==expected||readback.size!==next.bytes.length)throw Error('Remote commit verification failed: '+row.path);
   return desired;

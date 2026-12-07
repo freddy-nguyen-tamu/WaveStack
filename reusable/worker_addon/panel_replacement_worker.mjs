@@ -817,7 +817,7 @@ export default {
       return new Response(req.method==='HEAD'?null:code.body,{status:code.status,headers});
     }
     if(!await validSession(req,env))return unauthenticated(req);
-    const enc=await encryptionRoute(req,env,{logicalAsset,getOverrides,manualEncryptionPlan,githubConfigured,safeOverride});
+    const enc=await encryptionRoute(req,env,{logicalAsset,getOverrides,manualEncryptionPlan,githubConfigured,safeOverride,mintGithubToken,githubGuardFetch,githubFailure,boundedBody});
     if(enc)return renewIfNeeded(req,env,enc);
     const tan=await tanRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
     if(tan)return renewIfNeeded(req,env,tan);
