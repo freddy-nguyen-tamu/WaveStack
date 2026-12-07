@@ -14,8 +14,8 @@ const b=providerBudget(3,async()=>new Response('ok'));for(let i=0;i<3;i++)await 
 // in Node. No filesystem changes to installed site sources.
 const dir=await mkdtemp(join(tmpdir(),'or-quota-'));
 try{
- const fragment=await readFile(new URL('../browser_quota_fragment.js',import.meta.url),'utf8');
- await writeFile(join(dir,'manual.mjs'),fragment+`\nexport const timedFetch=quotaFetch, limited=async(fn)=>fn(), resourceError=(s)=>s===413; export const sha256=async b=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b)),x=>x.toString(16).padStart(2,'0')).join(''); function dailyQuota(s){return /daily quota/.test(s)} function waitSeconds(){return 60}`);
+ const source=await readFile(new URL('../reusable/manual_direct_upload.js',import.meta.url),'utf8');
+ await writeFile(join(dir,'manual.mjs'),source);
  const {quotaFetch}=await import(pathToFileURL(join(dir,'manual.mjs')));let calls=0;globalThis.fetch=async()=>{calls++;return new Response('ok')};
  for(let i=0;i<60;i++)assert.equal((await quotaFetch('https://api.github.com/x',{method:'PUT'})).status,200);assert.equal((await quotaFetch('https://api.github.com/x',{method:'PUT'})).status,429);assert.equal(calls,60);assert.equal((await quotaFetch('https://api.github.com/x')).status,200);
  await cp(new URL('../reusable/tan/',import.meta.url),join(dir,'tan'),{recursive:true});const file=join(dir,'tan','browser-upload.mjs');await writeFile(file,(await readFile(file,'utf8')).replace("'/manual-direct-upload.js'","'../manual.mjs'"));const {Publisher}=await import(pathToFileURL(file));
@@ -23,3 +23,4 @@ try{
  const left=await p.add(new Blob([a.subarray(0,400*1024)]));const right=await p.add(new Blob([a.subarray(400*1024)]));await p.flush();assert.equal(p.n,2);assert.equal(left.parts.length,2);assert.equal(right.parts.length,1);const reconstruct=parts=>Buffer.concat(parts.map(x=>Buffer.from(stored.get(x.pack).subarray(x.offset,x.offset+x.size))));assert.deepEqual(reconstruct(left.parts),Buffer.from(a.subarray(0,400*1024)));assert.deepEqual(reconstruct(right.parts),Buffer.from(a.subarray(400*1024)));
 }finally{await rm(dir,{recursive:true,force:true});}
 console.log('PASS quota normalization, mutation no-replay, read limits, shared write budget, Tan adaptive split with cross-boundary byte reconstruction');
+

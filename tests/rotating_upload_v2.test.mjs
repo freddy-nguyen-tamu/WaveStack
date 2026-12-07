@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import {readFile,mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {createHash,webcrypto} from 'node:crypto';
+import {resolvePack,locationValid,validVolume} from '../reusable/worker_addon/upload_volumes.mjs';
+import {readPartitioned,writePartitioned} from '../reusable/worker_addon/metadata_parts.mjs';
+if(!globalThis.crypto)globalThis.crypto=webcrypto;
+const H=b=>createHash('sha256').update(b).digest('hex'),G=b=>createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
+const repos=new Map(),tokens=new Map(),writes=[],desc='Private Open Reader Tan archive';let id=0;
+const add=name=>{if(!repos.has(name))repos.set(name,{info:{id:++id,name,description:desc,private:true,archived:false,owner:{login:'owner'},default_branch:'main'},files:new Map()});return repos.get(name)};
+const control='open-reader-tierlists';add(control);let cap=700*1024,splitLimit=300*1024;
+const token=(name,permission='write')=>{const t='t'+tokens.size;tokens.set(t,name);return {owner:'owner',repo:name,branch:'main',token:t,expires_at:new Date(Date.now()+3600000).toISOString(),repositories:[add(name).info],permissions:{contents:permission,metadata:'read'}}};
+const fake=async(url,opts={})=>{const u=new URL(url,'https://reader.test'),method=opts.method||'GET';if(u.origin==='https://reader.test'){const n=u.pathname.split('/').at(-1),repo=n==='token'?control:n;return Response.json(token(repo));}const parts=u.pathname.split('/'),name=parts[3],repo=repos.get(name);if(!repo)return new Response('',{status:404});const h=new Headers(opts.headers);assert([name,'*'].includes(tokens.get(h.get('Authorization')?.slice(7))));if(parts.length===4)return Response.json({...repo.info,size:Math.ceil([...repo.files.values()].reduce((s,b)=>s+b.length,0)/1024)});const path=parts.slice(5).join('/'),old=repo.files.get(path);if(method==='PUT'){const b=Buffer.from(JSON.parse(opts.body).content,'base64');if(name!==control&&b.length>splitLimit)return Response.json({message:'payload too large'},{status:413});if(old)return new Response('',{status:409});repo.files.set(path,b);writes.push([name,path]);return new Response('',{status:201});}if(!old)return new Response('',{status:404});return new Response(old);};
+const dir=await mkdtemp(join(tmpdir(),'or-volume-'));try{
+ await writeFile(join(dir,'manual.mjs'),await readFile(new URL('../reusable/manual_direct_upload.js',import.meta.url),'utf8'));
+ await writeFile(join(dir,'pack.mjs'),(await readFile(new URL('../reusable/tiers/pack_upload.mjs',import.meta.url),'utf8')).replace("'/manual-direct-upload.js'","'./manual.mjs'"));
+ const {RotatingPackUpload}=await import(pathToFileURL(join(dir,'pack.mjs')));const opts={kind:'tier',id:'a'.repeat(32),repo:control,tokenPath:'/api/tierlists/token',capacity:cap,fetcher:fake,pause:async()=>{},waitForQuota:false};
+ const data=new Uint8Array(900*1024);for(let i=0;i<data.length;i++)data[i]=(i*7+Math.floor(i/2000))%251;
+ const u=new RotatingPackUpload(opts),key='packs/'+H(data)+'.bin',p=await u.put(key,data);assert.equal(p.sha,H(data));assert.equal(p.git,G(data));const raw=add(control).files.get(key),loc=JSON.parse(raw);assert(locationValid('tier',loc,p.sha,data.length));assert.equal(loc.parts.length,4);assert(new Set(loc.parts.map(x=>x.repo)).size>=2);assert.equal(p.storageGit,G(raw));const n=writes.length;assert.deepEqual(await new RotatingPackUpload(opts).put(key,data),p);assert.equal(writes.length,n);assert(!validVolume('tier','open-reader-tan'));const env={GITHUB_OWNER:'owner',GITHUB_APP_ID:'1',GITHUB_APP_INSTALLATION_ID:'2'},deps={githubConfigured:()=>true,providerFetch:fake,mintGithubToken:async(_,scope)=>{if(!scope.repositories){const t='t'+tokens.size;tokens.set(t,'*');return {token:t};}return token(scope.repositories[0],scope.permissions.contents);}};const got=await resolvePack(new Uint8Array(raw),'tier',p.sha,data.length,env,deps);assert.deepEqual(got,data);assert.deepEqual(await resolvePack(data,'tier',p.sha,data.length,env,deps),data);await assert.rejects(()=>resolvePack(new Uint8Array(raw),'course',p.sha,data.length,env,deps));
+ const storeMap=new Map(),store={meta:async(p,opt)=>storeMap.get(p),put:async(p,b)=>storeMap.set(p,b.slice())},large=new TextEncoder().encode(JSON.stringify({data:'a'.repeat(1024*1024)}));await writePartitioned(store,'index.json',large,undefined,x=>x);assert(storeMap.size>=3);assert.deepEqual(await readPartitioned(store,'index.json',storeMap.get('index.json'),x=>x),large);const old=new TextEncoder().encode('{}');assert.deepEqual(await readPartitioned(store,'old.json',old,x=>x),old);
+ console.log('PASS: actual adaptive pack splitting, capacity-based repo rotation, locator reconstruction, legacy raw read, repeated-save reuse, private namespace rejection, partitioned metadata readback');
+}finally{await rm(dir,{recursive:true,force:true});}

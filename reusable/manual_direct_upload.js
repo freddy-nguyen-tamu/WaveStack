@@ -44,7 +44,7 @@ export async function quotaFetch(url,options={},ms=120000){
  if(route){const wait=await quotaUpdate(s=>quotaDelay(s,route.cost,Date.now(),route));if(wait)return new Response(JSON.stringify({error:'Shared upload quota cooldown; verified work retained'}),{status:429,headers:{'Retry-After':String(wait),'Content-Type':'application/json'}});}
  const r=await fetch(url,{...options,signal:options.signal||AbortSignal.timeout(ms)});
  if(!route||r.status<400)return r;
- const text=await r.clone().text().catch(()=>''),daily=dailyQuota(text),limited=r.status===429||r.status===403&&(r.headers.has('Retry-After')||r.headers.get('X-RateLimit-Remaining')==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(text));
+ const text=await r.clone().text().catch(()=>''),daily=dailyQuota(text),limited=r.status===429||/error(?: code)?[\s:"']*1015\b/i.test(text)||r.status===403&&(r.headers.has('Retry-After')||r.headers.get('X-RateLimit-Remaining')==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(text));
  if(!limited&&!daily)return r;
  const now=Date.now(),seconds=Math.max(waitSeconds(r,0,now),daily?Math.ceil((86400000-now%86400000)/1000)+5:0);await quotaUpdate(s=>{const key=daily?(route.d1&&/D1|rows read|rows written/i.test(text)?'d1Until':'workerUntil'):'until';s[key]=Math.max(s[key]||0,now+seconds*1000);});
  const headers=new Headers(r.headers);headers.set('Retry-After',String(seconds));return new Response(r.body,{status:429,headers});
@@ -53,20 +53,22 @@ export async function quotaFetch(url,options={},ms=120000){
 export function timedFetch(url,options={},ms=120000){return quotaFetch(url,options,ms);}
 export function resourceError(status,message){
  const text=String(message||'');
- return status===413||((status===400||status===422||status===500||status===503)&&/payload too large|request entity too large|(?:batch|request|file|body|index|pack).{0,50}(?:too large|exceeds.{0,20}(?:size|byte)|size limit)|too many (?:subrequests|sql variables|bound parameters)|exceeded (?:cpu|memory|resource) limit|worker resource limit|error\s*1102/i.test(text));
+ return status===413||((status===400||status===422||status===500||status===503)&&/payload too large|request entity too large|(?:batch|request|file|body|index|pack).{0,50}(?:too large|exceeds.{0,20}(?:size|byte)|size limit)|too many (?:subrequests|sql variables|bound parameters)|exceeded (?:cpu|memory|resource) limit|worker resource limit|(?:error(?: code)?[\s:"']*1102\b)|worker exceeded resource limits/i.test(text));
 }
-export function dailyQuota(message){return /daily (?:row |request |read |write )*(?:limit|quota)|(?:daily|per day).{0,40}(?:rows read|rows written|requests).{0,40}(?:limit|exceed)|D1_ERROR:.*(?:exceeded.*(?:daily|rows read|rows written)|daily.*limit)|(?:error(?: code)?[\s:"]+1027\b)/i.test(String(message||''));}
+export function dailyQuota(message){return /(?:error(?: code)?[\s:"']*1027\b|worker exceeded daily request limit)|daily (?:row |request |read |write )*(?:limit|quota)|(?:daily|per day).{0,40}(?:rows read|rows written|requests).{0,40}(?:limit|exceed)|D1_ERROR:.*(?:exceeded.*(?:daily|rows read|rows written)|daily.*limit)|(?:error(?: code)?[\s:"]+1027\b)/i.test(String(message||''));}
 class BatchTooLarge extends Error{constructor(message){super(message);this.name='BatchTooLarge';}}
-const transient=e=>e instanceof TypeError||['AbortError','TimeoutError','NetworkError'].includes(e?.name);
+export const transient=e=>e instanceof TypeError||['AbortError','TimeoutError','NetworkError'].includes(e?.name);
+export function recoverableProvider(status,message=''){const s=String(message);return !resourceError(status,s)&&!/not configured|not initialized|permission|not installed|refus(?:e|ing)|unexpected|integrity|checksum|invalid|scope|access (?:denied|and setup)|check (?:repository|GitHub App)|repository unavailable|authorization|forbidden|not found/i.test(s)&&([408,425,500,502,503,504,520,521,522,523,524].includes(status));}
+export function retryDelay(attempt=0){return Math.min(300,2**Math.min(8,Math.max(1,attempt)));}
 export async function limited(request,report,{pause=sleep,clock=()=>Date.now(),stage='GitHub request',retryServer=true}={}){
  let n=0,network=0;
- async function retry(detail){if(++network>4)throw Error(`${stage} did not finish after repeated connection/server failures: ${detail}. Retry Save to resume.`);const ms=Math.min(30000,1000*2**network);report(`${stage} · ${detail} · retrying in ${ms/1000}s (${network}/4)`);await pause(ms);}
- for(;;){let r;try{r=await request();}catch(e){if(!transient(e))throw e;await retry(e.name||'Network error');continue;}
+ async function retry(detail){const ms=1000*retryDelay(++network);report(`${stage} · ${detail} · retrying in ${ms/1000}s (attempt ${network}; verified work retained)`);await pause(ms);}
+ for(;;){let r;try{r=await request();}catch(e){if(!transient(e)||!retryServer)throw e;await retry(e.name||'Network error');continue;}
   const message=(r.status>=400)?await r.clone().text().catch(()=> ''):'';
   if(resourceError(r.status,message))return r;
   const daily=dailyQuota(message);
-  const throttled=daily||r.status===429||(r.status===403&&(r.headers.get('X-RateLimit-Remaining')==='0'||r.headers.has('Retry-After')||/secondary rate limit|api rate limit exceeded|abuse detection/i.test(message)));
-  if(!throttled){if(retryServer&&(r.status===408||[500,502,503,504].includes(r.status))){let detail='HTTP '+r.status;try{const data=JSON.parse(message);if(typeof data.error==='string')detail+=' — '+data.error.slice(0,500);}catch{}await retry(detail);continue;}return r;}
+  const throttled=daily||r.status===429||/error(?: code)?[\s:"']*1015\b/i.test(message)||(r.status===403&&(r.headers.get('X-RateLimit-Remaining')==='0'||r.headers.has('Retry-After')||/secondary rate limit|api rate limit exceeded|abuse detection/i.test(message)));
+  if(!throttled){if(retryServer&&recoverableProvider(r.status,message)){let detail='HTTP '+r.status;try{const data=JSON.parse(message);if(typeof data.error==='string')detail+=' — '+data.error.slice(0,500);}catch{}await retry(detail);continue;}return r;}
   const seconds=Math.max(waitSeconds(r,n++,clock()),daily?Math.ceil((86400000-clock()%86400000)/1000)+5:0),until=clock()+seconds*1000;network=0;
   while(clock()<until){report(`${stage} · Provider cooldown · ${Math.ceil((until-clock())/1000)} seconds remaining. Will resume automatically.`);await pause(Math.min(1000,until-clock()));}
  }
@@ -133,3 +135,4 @@ export class DirectUpload{
  if(!reuse){this.pack.push({p,bytes});this.packBytes+=bytes.length;this.size+=bytes.length;}
  this.pending.set(sha,p);this.indexBytes+=indexRecordBytes(p);this.known.set(sha,p);return p;}
 }
+

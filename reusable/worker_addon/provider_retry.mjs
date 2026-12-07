@@ -6,9 +6,10 @@ export function retryAfter(r, now=Date.now()){
  return Math.ceil(Math.max(60,Number.isFinite(n)?n:0,v&&!/^\d+$/.test(v)?(Date.parse(v)-now)/1000||0:0,(reset-now)/1000+3));
 }
 export async function normalizeQuota(r){
- if(r.status!==403&&r.status!==429)return r;
- if(r.status===403&&!r.headers.has('Retry-After')&&r.headers.get('X-RateLimit-Remaining')!=='0'&&!/secondary rate limit|abuse detection|rate limit exceeded/i.test(await r.clone().text().catch(()=>'')))return r;
- const h=new Headers(r.headers);h.set('Retry-After',String(retryAfter(r)));return new Response(r.body,{status:429,headers:h});
+ if(![403,429,503].includes(r.status))return r;
+ const detail=r.status===429?'':await r.clone().text().catch(()=>''),daily=/(?:daily|per day).{0,60}(?:request|row|quota|limit)|(?:error(?: code)?[\s:"']*1027\b)/i.test(detail);
+ if(r.status!==429&&!daily&&!r.headers.has('Retry-After')&&r.headers.get('X-RateLimit-Remaining')!=='0'&&!/secondary rate limit|abuse detection|rate limit exceeded|error(?: code)?[\s:"']*1015\b/i.test(detail))return r;
+ const h=new Headers(r.headers);h.set('Retry-After',String(Math.max(retryAfter(r),daily?Math.ceil((86400000-Date.now()%86400000)/1000)+5:0)));return new Response(r.body,{status:429,headers:h});
 }
 export async function providerFetch(url,opts={}, {fetcher=fetch,pause=sleep,readAttempts=2,timeout=20000}={}){
  const read=['GET','HEAD'].includes((opts.method||'GET').toUpperCase());
@@ -26,3 +27,4 @@ export function providerBudget(max=44,fetcher=fetch){let count=0;return {get use
 // Existing core transport already has its own retries/reconciliation; only
 // normalize the upstream throttling response, without introducing new retries.
 export async function githubGuardFetch(url,opts={}){return normalizeQuota(await fetch(url,opts));}
+

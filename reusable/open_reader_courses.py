@@ -1,7 +1,7 @@
 """Stage the course library shell only; uploaded content is never static assets."""
 from pathlib import Path
 import hashlib, re, shutil
-FILES=('reusable/open_reader_courses.py','reusable/courses/index.html','reusable/courses/style.css','reusable/courses/app.mjs','reusable/courses/archive_zip.mjs','reusable/courses/course_upload.mjs','reusable/worker_addon/course_archive_worker.mjs','reusable/manual_direct_upload.js')
+FILES=('reusable/open_reader_courses.py','reusable/courses/index.html','reusable/courses/style.css','reusable/courses/app.mjs','reusable/courses/archive_zip.mjs','reusable/courses/course_upload.mjs','reusable/worker_addon/course_archive_worker.mjs','reusable/manual_direct_upload.js','reusable/worker_addon/metadata_parts.mjs','reusable/worker_addon/upload_volumes.mjs','reusable/worker_addon/tan_provision.mjs','reusable/tiers/pack_upload.mjs')
 def hash_inputs(root):
     root=Path(root)
     return {n:hashlib.sha256((root/n).read_bytes()).hexdigest() for n in FILES}
@@ -22,3 +22,4 @@ def stage_assets(root,stage):
         pos=bars[0].end()-4
         html=html[:pos]+' <a class="arcade-home-link" href="/courses/" style="margin-right:14px;color:#f5d99f;font-weight:650;text-decoration:underline;white-space:nowrap">Courses</a>'+html[pos:]
         home.write_text(html,encoding='utf-8')
+

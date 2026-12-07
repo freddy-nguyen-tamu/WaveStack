@@ -17,3 +17,6 @@ await u.register();assert.equal(u.pending.size,0);assert.equal(sizes[0],800);ass
 let n=0;const res=await limited(async()=>++n===1?Response.json({error:'Cloudflare daily quota reached'},{status:503}):new Response('ok'),report,{pause,clock});assert.equal(res.status,200);assert.ok(now>=Date.UTC(2026,10,28,0,0,0));
 let retries=0;const denied=await limited(async()=>{retries++;return new Response('permission denied',{status:403});},report,{pause,clock});assert.equal(denied.status,403);assert.equal(retries,1);assert.equal(resourceError(422,'invalid owner'),false);
 console.log('PASS: explicit GitHub 413 scales byte packs, Worker resource rejection splits complete-pack indexes, daily quota waits to midnight, permanent 403 never retried.');
+
+
+let attempts=0;const eventual=await limited(async()=>++attempts<=12?Response.json({error:'upstream temporarily unavailable'},{status:503}):new Response('ok'),report,{pause,clock});assert.equal(attempts,13);assert.equal(eventual.status,200);let writes=0;await assert.rejects(()=>limited(async()=>{writes++;throw new TypeError('connection lost');},report,{pause,clock,retryServer:false}),TypeError);assert.equal(writes,1);console.log('PASS: repeated provider failures retry beyond old cap; ambiguous write is not blindly replayed.');

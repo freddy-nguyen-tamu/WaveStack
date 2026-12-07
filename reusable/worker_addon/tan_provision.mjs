@@ -1,6 +1,6 @@
 // Server-only repository administration. Never return the installation-wide token.
 import {providerFetch,retryAfter} from './provider_retry.mjs';
-const NAME=/^open-reader-tan(?:-browser-vol-\d{3,4})?$/, DESCRIPTION='Private Open Reader Tan archive';
+const NAME=/^(?:open-reader-tan(?:-browser-vol-\d{3,16})?|or-tan-[a-f0-9]{64}-[1-9]\d{0,15}|or-(?:tier|course|tribute)-[a-f0-9]{32,64}-[1-9]\d{0,15})$/, DESCRIPTION='Private Open Reader Tan archive';
 const ready=new Map(),pending=new Map();
 function error(message,status=503,headers={}){return Object.assign(new Error(message),{status,headers});}
 async function checked(r){if(r.ok)return r;const msg=await r.text();if(r.status===429||r.status===403&&(r.headers.has('Retry-After')||r.headers.get('X-RateLimit-Remaining')==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(msg)))throw error('GitHub repository provisioning cooldown',429,{'Retry-After':String(retryAfter(r))});throw error('GitHub repository provisioning HTTP '+r.status+'; verify GitHub App Administration: write and repository access');}

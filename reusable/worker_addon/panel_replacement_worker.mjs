@@ -269,7 +269,7 @@ let githubInstallation = null;
 let overridesMemo = null;
 const STREAM_RE = /^\/api\/github-image\/([a-z0-9-]+)\/([A-Za-z0-9_.-]{1,160})\/([1-9][0-9]*)$/;
 const WRITE_RE = /^\/api\/admin\/github-image\/([a-z0-9-]+)\/([A-Za-z0-9_.-]{1,160})\/([1-9][0-9]*)$/;
-const REPO_RE = /^[a-z0-9-]+-vol-[0-9]{3}$/;
+const REPO_RE = /^[a-z0-9-]+-vol-[0-9]{3,16}$/;
 const FILE_RE = /^chapters\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const PARTIAL_FILE_RE = /^partial\/([a-z0-9-]+)\/([A-Za-z0-9_.-]{1,160})\/([0-9]{4,})-([a-f0-9]{64})\.(?:jpg|png|webp|gif)$/;
 const toHex = b => Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
@@ -309,7 +309,7 @@ async function githubToken(env) {
 // Only the server can provision repositories. Browser credentials are limited
 // to one newly reserved private import repository; never mint for archive repos.
 export async function browserImportToken(env,repo,marker) {
-  if(!/^import-[a-f0-9]{32}-vol-[0-9]{3}$/.test(repo)||!/^open-reader-browser:[a-f0-9-]{36}$/.test(marker))throw Error('Invalid import repository identity');
+  if(!/^import-[a-f0-9]{32}-vol-[0-9]{3,16}$/.test(repo)||!/^open-reader-browser:[a-f0-9-]{36}$/.test(marker))throw Error('Invalid import repository identity');
   const owner=String(env.GITHUB_OWNER||'');if(!/^[A-Za-z0-9-]{1,39}$/.test(owner))throw Error('Invalid owner');
   const headers={Authorization:'Bearer '+await githubToken(env),Accept:'application/vnd.github+json','Content-Type':'application/json','X-GitHub-Api-Version':'2026-03-10','User-Agent':'open-reader-streaming'};
   const url='https://api.github.com/repos/'+owner+'/'+repo;
@@ -369,7 +369,7 @@ async function gh(env, method, repo, path, {accept='application/vnd.github+json'
   let response=await request();
   // A different Worker isolate may still hold a token minted before the
   // import volume was created. Refresh only once, only on reads, never on throttles.
-  if(!readToken&&method==='GET'&&/^import-[a-f0-9]{32}-vol-[0-9]{3}$/.test(repo)&&[401,403,404].includes(response.status)&&!(await githubFailure(response.clone())).throttled){githubInstallation=null;response=await request();}
+  if(!readToken&&method==='GET'&&/^import-[a-f0-9]{32}-vol-[0-9]{3,16}$/.test(repo)&&[401,403,404].includes(response.status)&&!(await githubFailure(response.clone())).throttled){githubInstallation=null;response=await request();}
   return response;
 }
 async function githubFailure(response) {
@@ -403,7 +403,7 @@ async function githubFile(env, repo, path, options={}) {
 // a failed chapter does not mint a token or enumerate a tree for every panel.
 const importVolumeChecks=new Map();
 async function importVolumeInventory(env,repo,{fresh=false}={}){
- if(!/^import-[a-f0-9]{32}-vol-[0-9]{3}$/.test(repo))throw Error('Invalid import volume');
+ if(!/^import-[a-f0-9]{32}-vol-[0-9]{3,16}$/.test(repo))throw Error('Invalid import volume');
  const owner=String(env.GITHUB_OWNER||'');
  if(!/^[A-Za-z0-9-]{1,39}$/.test(owner))throw Error('Invalid owner');
  const key=owner.toLowerCase()+':'+env.GITHUB_APP_ID+':'+env.GITHUB_APP_INSTALLATION_ID+':'+repo;
@@ -864,3 +864,4 @@ export default {
   },
   async scheduled(event,env,_ctx){try{const out=await archiveJourneyEvents(env,journeyArchiveRemote,event?.scheduledTime??Date.now());console.log("JOURNEY_ARCHIVE",out.archived,out.reason);}catch(e){const detail=String(e?.message||e);const safe=/^(?:Journey (?:history|archive)|GitHub App installation rejected credential:)/.test(detail)?detail.slice(0,180):"database or network error";console.error("JOURNEY_ARCHIVE_PAUSED",safe);throw Error("Journey archive paused; unverified events remain in D1");}}
 };
+

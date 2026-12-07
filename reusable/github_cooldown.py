@@ -87,9 +87,10 @@ def git_size_rejected(message):
 def cloudflare_retry_delay(message, attempt=0, now=None):
     """Recognize only explicit quotas; permanent storage/asset limits do not wait."""
     msg=str(message or '').lower(); now=time.time() if now is None else now
-    if re.search(r'daily (?:row |request |read |write )*(?:limit|quota)|(?:daily|per day).{0,40}(?:rows read|rows written|requests).{0,40}(?:limit|exceed)',msg):
+    if re.search(r'error(?: code)?[\s:"\']*1027\b|daily (?:row |request |read |write )*(?:limit|quota)|(?:daily|per day).{0,40}(?:rows read|rows written|requests).{0,40}(?:limit|exceed)',msg):
         return max(backoff(attempt),86400-now%86400+5)
-    if re.search(r'\b(?:http|status(?: code)?|returned error)[ :]+429\b|too many requests|rate limit(?:ed| exceeded| reached)',msg):
+    if re.search(r'error(?: code)?[\s:"\']*1015\b|\b(?:http|status(?: code)?|returned error)[ :]+429\b|too many requests|rate limit(?:ed| exceeded| reached)',msg):
         retry=re.search(r'retry-after[\s:="\']+(\d+)',msg)
         return max(backoff(attempt),int(retry[1]) if retry else 300)
     return None
+

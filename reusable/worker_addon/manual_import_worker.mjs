@@ -76,7 +76,7 @@ async function publishedPage(db,slug,sha){
 function locationFor(p,slug,sha){
  if(!p)return null;
  if(p.repo==='open-reader')return {...p,path:filePath(slug,sha)};
- if(!new RegExp('^'+slug+'-vol-[0-9]{3}$').test(p.repo))throw new Invalid('Invalid imported volume',503);
+ if(!new RegExp('^'+slug+'-vol-[0-9]{3,16}$').test(p.repo))throw new Invalid('Invalid imported volume',503);
  if(!['png','jpg'].includes(p.format))throw new Invalid('Invalid imported page format',503);
  if(p.pack){if(!SHA.test(p.pack)||!Number.isSafeInteger(p.offset)||!Number.isSafeInteger(p.pack_size)||p.offset<0||p.pack_size>MAX_BYTES||p.offset+p.size>p.pack_size)throw new Invalid('Invalid packed image location',503);return {...p,path:'packs/'+p.pack+'.bin'};}
  return {...p,path:'pages/'+sha+'.'+p.format};
@@ -241,9 +241,9 @@ export async function manualRoute(req,env,deps){
      // Reserve from the high end so older local imports can keep their low-numbered volumes.
      const existing=(await db.prepare('SELECT volume FROM manual_browser_volumes_v1 WHERE slug=?').bind(slug).all()).results||[];
      const indexed=(await db.prepare('SELECT DISTINCT repo FROM manual_local_pages_v1 WHERE slug=?').bind(slug).all()).results||[];
-     const used=new Set([...existing.map(x=>x.volume),...indexed.map(x=>Number(x.repo.slice(-3)))]);
+     const used=new Set([...existing.map(x=>x.volume),...indexed.map(x=>Number(x.repo.split('-vol-').at(-1)))]);
      let volume=999;while(volume>0&&used.has(volume))volume--;
-     if(!volume)throw new Invalid('No unused import volumes remain',409);
+     if(!volume){volume=1000;while(used.has(volume))volume++;if(!Number.isSafeInteger(volume))throw new Invalid('Invalid repository allocation',409);}
      await db.prepare('INSERT OR IGNORE INTO manual_browser_volumes_v1(slug,revision,batch,volume,marker) VALUES (?,?,?,?,?)').bind(slug,r.revision,body.batch,volume,'open-reader-browser:'+crypto.randomUUID()).run();
      reserved=await db.prepare('SELECT * FROM manual_browser_volumes_v1 WHERE slug=? AND batch=?').bind(slug,body.batch).first();
     }
@@ -255,7 +255,7 @@ export async function manualRoute(req,env,deps){
    }
    if(local[2]==='recover'){
     if(r.status!=='draft')throw new Invalid('Only unpublished drafts can be recovered',409);
-    if(!Number.isInteger(body.volume)||body.volume<1||body.volume>999)throw new Invalid('Invalid recovery volume');
+    if(!Number.isSafeInteger(body.volume)||body.volume<1)throw new Invalid('Invalid recovery volume');
     const reserved=await db.prepare('SELECT volume FROM manual_browser_volumes_v1 WHERE slug=? AND revision=? AND volume=?').bind(slug,r.revision,body.volume).first();
     if(!reserved)throw new Invalid('No reserved browser volume for this draft',404);
     const repo=slug+'-vol-'+String(body.volume).padStart(3,'0');
@@ -278,7 +278,7 @@ export async function manualRoute(req,env,deps){
     const entries=await listing.json();if(!Array.isArray(entries)||entries.length>=1000)throw new Invalid('Invalid or truncated GitHub index directory',409);
     return json({indexes:entries.filter(x=>x.type==='file'&&/^[a-f0-9]{64}\.json$/.test(x.name)).map(x=>x.name.slice(0,-5)).sort()});
    }
-   if(!Number.isInteger(body.volume)||body.volume<1||body.volume>999||!SHA.test(body.index||''))throw new Invalid('Invalid volume index');
+   if(!Number.isSafeInteger(body.volume)||body.volume<1||!SHA.test(body.index||''))throw new Invalid('Invalid volume index');
    const repo=slug+'-vol-'+String(body.volume).padStart(3,'0');
    const receipt=await db.prepare('SELECT count FROM manual_index_receipts_v1 WHERE slug=? AND revision=? AND volume=? AND digest=?').bind(slug,r.revision,body.volume,body.index).first();
    if(receipt&&!body.recover)return json({ok:true,count:receipt.count});
@@ -403,3 +403,4 @@ export async function manualRoute(req,env,deps){
   throw new Invalid('Method not allowed',405);
  }catch(e){const limited=providerFailure(e);if(limited)return limited;if(e instanceof Invalid)return json({error:e.message},e.status);console.error('MANUAL_IMPORT_ERROR',String(e?.message||e));return json({error:'Import storage temporarily unavailable. Existing published comics are unchanged.'},503);}
 }
+
