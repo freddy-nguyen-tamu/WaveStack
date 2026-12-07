@@ -252,16 +252,15 @@ const cdp = async (method, params={}) => {
     throw Error('Chrome debugger unavailable on the paired tab');
   return call(chrome.debugger, 'sendCommand', {tabId: inspectedTabId}, method, params);
 };
-async function attachSelectedTab() {
-  if (!chrome.debugger?.attach || !state) return false;
-  if (inspectedTabId === state.tabId && inspectedReady) return true;
+async function attachSelectedTab(tabId=state?.tabId) {
+  if (!chrome.debugger?.attach || !Number.isInteger(tabId)) return false;
+  if (inspectedTabId === tabId && inspectedReady) return true;
   if (inspectedTabId !== null) {
     try {await call(chrome.debugger, 'detach', {tabId: inspectedTabId});} catch {}
   }
   inspectedTabId = null;
   inspectedReady = false;
   clearImageMemory();
-  const tabId = state.tabId;
   await call(chrome.debugger, 'attach', {tabId}, '1.3');
   inspectedTabId = tabId;
   try {
@@ -306,6 +305,10 @@ if (permittedWebRequestUrls.length && chrome.webRequest?.onCompleted?.addListene
 }
 if (chrome.debugger?.onEvent?.addListener) {
   chrome.debugger.onEvent.addListener((source, method, params={}) => {
+    if(source.tabId===inlineFilterTab){
+      if(method==='Page.frameNavigated'&&!params.frame?.parentId&&params.frame?.id)inlineFilterFrame=params.frame.id;
+      if(method==='Fetch.requestPaused'){filterPausedReaderDocument(source.tabId,params).catch(e=>console.warn('READER_INLINE_PREVENTION_ERROR:',String(e)));return;}
+    }
     if (!state || source.tabId !== state.tabId || source.tabId !== inspectedTabId ||
         !inspectedReady) return;
     // Chrome JavaScript dialogs are NOT the native form-repost warning.
@@ -397,6 +400,7 @@ if (chrome.debugger?.onEvent?.addListener) {
 }
 if (chrome.debugger?.onDetach?.addListener) {
   chrome.debugger.onDetach.addListener(source => {
+    if(source.tabId===inlineFilterTab){inlineFilterTab=null;inlineFilterFrame=null;}
     if (source.tabId === inspectedTabId) {
       inspectedTabId = null; inspectedReady = false; clearImageMemory();
     }
@@ -2231,6 +2235,93 @@ async function disarmReaderFilter(tabId){
 }
 chrome.tabs.onRemoved?.addListener(tabId=>disarmReaderFilter(tabId).catch(e=>console.warn('READER_REQUEST_FILTER_CLEANUP:',String(e))));
 
+// Inline marketing script prevention. Inspect original HTML before parsing;
+// never mutate a live reader DOM, simulate clicks or change its image sources.
+function isStandaloneMarketingScript(code) {
+  if(typeof code!=='string'||code.length<80||code.length>250000)return false;
+  // Independent positive evidence: commercial purpose AND unsolicited UI
+  // AND an automatic trigger. Never classify a script merely for using scroll,
+  // timers, modal, blur or images. Mixed/unknown reader logic is left alone.
+  const commercial=/\b(?:advertis(?:e|ing|ement)|affiliate|sponsor(?:ed|ship)?|promotional|promotion|product(?:s|list|link|url|offer)|adserver|adnetwork|popunder)\b|(?:^|[^\w])(?:aff|promo|ads)[_-]/i.test(code);
+  const ui=/\b(?:modal|overlay|popup|popunder|interstitial|blur)\b|(?:modal|overlay|popup|blur)(?:[A-Z_-]|s\b)/i.test(code);
+  const automatic=/\b(?:setTimeout|setInterval|IntersectionObserver)\s*\(|\baddEventListener\s*\(\s*['"]scroll['"]|\.on\s*\(\s*['"]scroll[.'"]/i.test(code);
+  const mutation=/\b(?:appendChild|insertAdjacentHTML|replaceWith|showModal|createElement|classList\s*\.\s*add|window\s*\.\s*open)\s*\(|\.(?:append|wrap|addClass|show)\s*\(/i.test(code);
+  const independent=/\b(?:products|productList|productLinks|affiliate|advertisement|advertising|sponsored|promotion|promotional|adserver|adnetwork|popunder)\b/i.test(code);
+  // Do not change login, anti-bot, subscriptions/DRM, network-fed readers, or
+  // code that actually assigns reader image URLs or implements navigation.
+  const protectedCode=/\b(?:captcha|recaptcha|hcaptcha|turnstile|paywall|drm|subscription|subscribeToRead|authToken|password|login|signIn|licenseKey|accessToken|fetch|XMLHttpRequest|WebSocket|EventSource|createImageBitmap|drawImage|decodeImage|loadImage|loadImages|loadPage|loadPages|nextChapter|previousChapter|lazyLoad|lazyload)\b|\.\s*(?:src|srcset)\s*=|\.\s*(?:setAttribute|attr)\s*\(\s*['"](?:src|srcset|data-src)['"]|\bimport\s*\(/i.test(code);
+  const socialPromo=/\bfollowLink\b|follow[_-](?:popup|link|page)/i.test(code)&&/\blaterBtn\b|\b(?:remindLater|dismissLater)\b/i.test(code)&&/\bshowPopup\b|\bshowModal\b/i.test(code);
+  const explicitAd=/\b(?:advertis(?:e|ing|ement)|affiliate|sponsored|promotional|adserver|adnetwork|popunder)\b|(?:^|[^a-z0-9])(?:aff|ad|ads|promo)(?=[^a-z0-9]|$)/i.test(code);
+  return ((commercial&&independent&&explicitAd)||socialPromo)&&ui&&automatic&&mutation&&!protectedCode;
+}
+function filterReaderInlineScripts(html) {
+  // Bounded, quote-aware HTML token scanner. Skip comments and raw-text
+  // elements; only consider inline executable scripts in the document.
+  const lower=html.replace(/[A-Z]/g,c=>c.toLowerCase());let pos=0,start=0,templateDepth=0,blocked=0;const pieces=[];
+  const endTag=i=>{let q='';for(;i<html.length;i++){const c=html[i];if(q){if(c===q)q='';}else if(c==='"'||c==="'")q=c;else if(c==='>')return i+1;}return -1;};
+  while(pos<html.length){
+    const i=html.indexOf('<',pos);if(i<0)break;
+    if(lower.startsWith('<!--',i)){const e=lower.indexOf('-->',i+4);if(e<0)break;pos=e+3;continue;}
+    const m=/^<(\/?)([a-z][a-z0-9:-]*)(?=[\s/>])/i.exec(html.slice(i,i+128));
+    if(!m){pos=i+1;continue;}
+    const e=endTag(i+m[0].length);if(e<0)break;
+    const name=m[2].toLowerCase(), closing=!!m[1];pos=e;
+    if(name==='template'){templateDepth=Math.max(0,templateDepth+(closing?-1:1));continue;}
+    if(closing)continue;
+    if(name==='plaintext')break;
+    if(!['script','style','textarea','title','xmp','iframe','noembed','noframes','noscript'].includes(name))continue;
+    const close=new RegExp('</'+name+'(?=[\\s/>])','ig');close.lastIndex=e;const found=close.exec(html);if(!found)break;
+    const after=endTag(found.index+found[0].length);if(after<0)break;
+    pos=after;if(name!=='script'||templateDepth)continue;
+    const attrs=html.slice(i+m[0].length,e-1);
+    const parsed=Object.create(null);const attrPattern=/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;let a;
+    while((a=attrPattern.exec(attrs)))if(!Object.hasOwn(parsed,a[1].toLowerCase()))parsed[a[1].toLowerCase()]=a[2]??a[3]??a[4]??'';
+    if(Object.hasOwn(parsed,'src'))continue;
+    const type=(parsed.type||'').trim().toLowerCase();
+    if(type&&!['text/javascript','application/javascript','text/ecmascript','application/ecmascript','module'].includes(type))continue;
+    if(!isStandaloneMarketingScript(html.slice(e,found.index)))continue;
+    // Empty script body, preserve its original tag and attributes. No inserted
+    // executable content, CSP changes, HTML restructuring or live DOM cleanup.
+    pieces.push(html.slice(start,e));start=found.index;blocked++;
+  }
+  if(!blocked)return {html,blocked:0};pieces.push(html.slice(start));return {html:pieces.join(''),blocked};
+}
+let inlineFilterTab=null,inlineFilterFrame=null;
+const readerDebugger=(tabId,method,params={})=>call(chrome.debugger,'sendCommand',{tabId},method,params);
+async function armReaderInlineFilter(tabId) {
+  if(!chrome.debugger?.attach||!chrome.debugger?.onEvent?.addListener){console.warn('READER_INLINE_PREVENTION_UNAVAILABLE: debugger API unavailable');return false;}
+  if(inlineFilterTab===tabId&&inspectedTabId===tabId&&inspectedReady)return true;
+  await attachSelectedTab(tabId);
+  const tree=await checkedIO(readerDebugger(tabId,'Page.getFrameTree'),'identify owned top frame',5000);
+  if(!tree?.frameTree?.frame?.id)throw Error('Owned top frame unavailable');
+  inlineFilterTab=tabId;inlineFilterFrame=tree.frameTree.frame.id;
+  try{await checkedIO(readerDebugger(tabId,'Fetch.enable',{patterns:[{urlPattern:'https://*',resourceType:'Document',requestStage:'Response'}]}),'arm inline marketing prevention',5000);}
+  catch(e){inlineFilterTab=null;inlineFilterFrame=null;throw e;}
+  console.info('READER_INLINE_PREVENTION_READY tab_id='+tabId);return true;
+}
+function encodeReaderBody(value){const bytes=new TextEncoder().encode(value);let binary='';for(let i=0;i<bytes.length;i+=16384)binary+=String.fromCharCode(...bytes.subarray(i,i+16384));return btoa(binary);}
+function decodeReaderBody(body){if(!body.base64Encoded)return body.body;const bytes=Uint8Array.from(atob(body.body),c=>c.charCodeAt(0));return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);}
+async function filterPausedReaderDocument(tabId,p) {
+  const cmd=(method,params={})=>readerDebugger(tabId,method,{requestId:p.requestId,...params});
+  let fulfilled=false;
+  try {
+    if(tabId!==inlineFilterTab||p.frameId!==inlineFilterFrame||p.resourceType!=='Document'||!sourceMatches(p.request?.url)||p.request?.method!=='GET'||p.responseStatusCode!==200)return;
+    const headers=p.responseHeaders||[],get=n=>headers.find(h=>h.name.toLowerCase()===n)?.value||'';
+    const type=get('content-type');if(!/^text\/html(?:\s*;|$)/i.test(type))return;
+    const charset=/charset\s*=\s*["']?([^;\s"']+)/i.exec(type)?.[1];
+    // Only explicit UTF-8 documents; do not rewrite unknown encodings or very
+    // large responses, partial responses, or integrity-signed documents.
+    if(!charset||!/^utf-?8$/i.test(charset)||Number(get('content-length'))>8000000||get('content-range')||get('signature')||get('signature-input')||get('content-digest')||get('digest'))return;
+    const body=await cmd('Fetch.getResponseBody');if(typeof body?.body!=='string'||body.body.length>12000000)return;
+    const html=decodeReaderBody(body);const result=filterReaderInlineScripts(html);if(!result.blocked)return;
+    const responseHeaders=headers.filter(h=>!['content-length','content-encoding','transfer-encoding','etag','content-md5'].includes(h.name.toLowerCase()));
+    await cmd('Fetch.fulfillRequest',{responseCode:200,responseHeaders,body:encodeReaderBody(result.html)});fulfilled=true;
+    console.info('READER_INLINE_PREVENTED scripts='+result.blocked+' tab_id='+tabId);
+  }catch(e){console.warn('READER_INLINE_PREVENTION_ERROR:',String(e));}
+  finally{if(!fulfilled){try{await cmd('Fetch.continueRequest');}catch(e){console.warn('READER_INLINE_CONTINUE_ERROR:',String(e));}}}
+}
+
+
 async function pickComicTab(site, startupUrl='', nonce='') {
   const requested=trustedStartupUrl(site,startupUrl);
   // Never silently fall back to a manual tab when an automatic startup URL is invalid.
@@ -2254,6 +2345,7 @@ async function pickComicTab(site, startupUrl='', nonce='') {
     const previousSession=!!nonce && nonce!==saved.comicBridgeManagedNonce;
     if(managed && !previousSession && !wake) {
       await armReaderFilter(managed.id);
+      await armReaderInlineFilter(managed.id).catch(e=>console.warn('READER_INLINE_PREVENTION_UNAVAILABLE:',String(e)));
       if(canonicalPage(managed.url)!==canonicalPage(requested)) {
         await cleanupArchiverTabs(managed.id,managed.url);
         return tabsUpdate(managed.id,{url:requested,active:true});
@@ -2268,6 +2360,7 @@ async function pickComicTab(site, startupUrl='', nonce='') {
       const staging=wake || await call(chrome.tabs,'create',{url:'about:blank',active:true});
       try {
         await armReaderFilter(staging.id);
+        await armReaderInlineFilter(staging.id).catch(e=>console.warn('READER_INLINE_PREVENTION_UNAVAILABLE:',String(e)));
         owned=await tabsUpdate(staging.id,{url:requested,active:true});
       } catch(e) {
         await disarmReaderFilter(staging.id).catch(()=>{});
@@ -2486,7 +2579,7 @@ async function workLoop() {
           dialogNavigationInFlight=true;
           handledNavigationDialogs=0;
           // Best-effort: the existing debugger also observes JS dialogs.
-          try {await attachSelectedTab();}
+          try {if(state.managedSite)await armReaderInlineFilter(state.tabId);else await attachSelectedTab();}
           catch(e) {console.debug('Managed tab JS dialog monitor unavailable:',String(e));}
         }
         response={id:command.id,ok:true,data:await execute(command)};
