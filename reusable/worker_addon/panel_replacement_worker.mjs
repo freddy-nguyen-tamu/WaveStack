@@ -6,7 +6,9 @@ import { tanRoute } from './tan_worker.mjs';
 import { tierListRoute } from './tierlist_worker.mjs';
 import { courseArchiveRoute } from './course_archive_worker.mjs';
 import { tributeRoute } from './tribute_worker.mjs';
-import { manualRoute } from './manual_import_worker.mjs';
+import { manualRoute, manualEncryptionPlan } from './manual_import_worker.mjs';
+import {restoreStorage} from './comic_storage_codec.mjs';
+import {encryptionRoute} from './comic_encryption_worker.mjs';
 import { arcadeRoute } from './arcade_worker.mjs';
 import { journeyRoute, journeyConfigured, archiveJourneyEvents } from './journey_worker.mjs';
 /* Cloudflare Worker entrypoint for the EXISTING shared-reader assets.
@@ -539,9 +541,10 @@ async function serveGithubImage(req,env,ctx,slug,chapter,index){
   try{result=await githubFile(env,selected.src.repo,selected.src.path)}
   catch(e){return error('GitHub temporarily unavailable: '+e.message,502)}
   if(result.status!==200)return error('GitHub image unavailable: HTTP '+result.status,502);
+  if(result.body.length>25*1024*1024 || result.body.length<32)return error('GitHub returned invalid image bytes',502);
+  try{result.body=await restoreStorage(result.body,selected.sha);}catch{return error('GitHub image SHA-256 mismatch; refusing corrupt panel',502);}
   const mime=guessMime(result.body);
-  if(!mime || result.body.length>25*1024*1024 || result.body.length<32)return error('GitHub returned invalid image bytes',502);
-  if(await shaHex(result.body)!==selected.sha)return error('GitHub image SHA-256 mismatch; refusing corrupt panel',502);
+  if(!mime)return error('GitHub returned invalid image bytes',502);
   const versioned=new URL(req.url).searchParams.get('v')===selected.sha;
   const response=new Response(result.body,{headers:{'Content-Type':mime,
     'Cache-Control':versioned?'public,max-age=31536000,immutable':'public,max-age=60,must-revalidate',
@@ -814,6 +817,8 @@ export default {
       return new Response(req.method==='HEAD'?null:code.body,{status:code.status,headers});
     }
     if(!await validSession(req,env))return unauthenticated(req);
+    const enc=await encryptionRoute(req,env,{logicalAsset,getOverrides,manualEncryptionPlan,githubConfigured,safeOverride});
+    if(enc)return renewIfNeeded(req,env,enc);
     const tan=await tanRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
     if(tan)return renewIfNeeded(req,env,tan);
     const tiers=await tierListRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
@@ -864,4 +869,5 @@ export default {
   },
   async scheduled(event,env,_ctx){try{const out=await archiveJourneyEvents(env,journeyArchiveRemote,event?.scheduledTime??Date.now());console.log("JOURNEY_ARCHIVE",out.archived,out.reason);}catch(e){const detail=String(e?.message||e);const safe=/^(?:Journey (?:history|archive)|GitHub App installation rejected credential:)/.test(detail)?detail.slice(0,180):"database or network error";console.error("JOURNEY_ARCHIVE_PAUSED",safe);throw Error("Journey archive paused; unverified events remain in D1");}}
 };
+
 

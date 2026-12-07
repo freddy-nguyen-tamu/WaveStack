@@ -2846,9 +2846,11 @@ def _fetch_verified_files(db, rows, target, owner, *, remote_url=None):
                     source = src.joinpath(*posix.parts)
                     if not source.is_file() or source.is_symlink():
                         raise RuntimeError(f'GitHub archive missing image: {relative}')
-                    data = source.read_bytes()
-                    if hashlib.sha256(data).hexdigest() != im['sha256']:
-                        raise RuntimeError(f'GitHub archive checksum mismatch: {relative}')
+                    from .comic_storage_codec import restore_storage
+                    try:
+                        data = restore_storage(source.read_bytes(), im['sha256'])
+                    except ValueError as exc:
+                        raise RuntimeError(f'GitHub archive checksum mismatch: {relative}') from exc
                     dest = target.joinpath(*posix.parts)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(data)
@@ -4139,3 +4141,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

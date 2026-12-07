@@ -11,7 +11,7 @@ def stage_assets(root,stage):
     css=(root/'reusable/route_loading.css').read_text(encoding='utf-8')
     block='<style id="or-route-loading-css">'+css+'</style><script id="or-route-loading-script">'+js+'</script>'
     readers=[*stage.glob('comics/*'),stage/'manual-reader-template']
-    native=[stage/p for p in ('index.html','tiers/index.html','tan/index.html','tribute/index.html','courses/index.html','fable/index.html','add-comic/index.html','games/index.html','arcade/index.html','your-journey/index.html','privacy/index.html')]
+    native=[stage/p for p in ('index.html','tiers/index.html','tan/index.html','tribute/index.html','courses/index.html','fable/index.html','add-comic/index.html','games/index.html','arcade/index.html','your-journey/index.html','privacy/index.html','encrypt/index.html')]
     native += list(stage.glob('arcade/*/index.html'))
     for folder in readers:
         native.extend(folder/p for p in ('overview/index.html','settings.html'))
@@ -88,3 +88,4 @@ def stage_assets(root,stage):
     edit('arcade/arcade.js',"const id=location.pathname.split('/')[2];if(!id", "orGamesReady();const id=location.pathname.split('/')[2];if(!id")
     edit('arcade/arcade.js',"await start(g);}}catch(e){status(e.message,true);}})();", "await start(g);}}catch(e){status(e.message,true);}finally{orGamesReady();}})();")
     print(f'open-reader: route loading feedback staged on {count} native HTML shells',flush=True)
+

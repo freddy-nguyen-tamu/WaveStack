@@ -1,3 +1,4 @@
+import {restoreStorage} from './comic_storage_codec.mjs';
 /* Imported comics are separate from the static archive registry. All calls enter
  * after the existing site-wide session check. Only this namespace is writable.
  * GitHub is the image store; D1 contains only metadata and publication pointers. */
@@ -103,7 +104,8 @@ async function packedFile(req,env,deps,p){
   let f=await deps.githubFile(env,p.repo,p.path);
   if(f.status===404&&deps.importVolumeInventory){const inv=await deps.importVolumeInventory(env,p.repo);if(inv.status!==200)return inv;if(inv.files.get(p.path)!==p.pack_size)return {status:404};f=await deps.githubFile(env,p.repo,p.path,{ref:inv.branch,readToken:inv.readToken});}
   if(f.status!==200)return f;
-  if(f.body?.length!==p.pack_size||await deps.shaHex(f.body)!==p.pack)throw new Invalid('GitHub batch checksum mismatch',502);
+  if(f.body?.length!==p.pack_size)throw new Invalid('GitHub batch checksum mismatch',502);
+  try{f.body=await restoreStorage(f.body,p.pack);}catch{throw new Invalid('GitHub batch checksum mismatch',502);}
   if(cache){const stored=new Response(f.body,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'public,max-age=31536000,immutable','ETag':'"'+p.pack+'"'}});deps.ctx.waitUntil(cache.put(key,stored).catch(()=>{}));}
   return f;
  })();packFlights.set(identity,task);try{const value=await task;if(value.status===200)recentPack={identity,until:Date.now()+60000,value};return value;}finally{if(packFlights.get(identity)===task)packFlights.delete(identity);}
@@ -139,7 +141,7 @@ async function serveManualPage(req,env,deps,p,sha,cacheable){
     if(inventory.files.get(path)!==p.size)continue;
     const found=await deps.githubFile(env,repo,path,{ref:inventory.branch,readToken:inventory.readToken});
     if(found.throttled||found.status===429){f=found;break;}
-    if(found.status===200&&found.body?.length===p.size&&await deps.shaHex(found.body)===sha){recovered=found;break;}
+    if(found.status===200&&found.body?.length===p.size){try{found.body=await restoreStorage(found.body,sha);recovered=found;break;}catch{}}
    }
    if(recovered||f.throttled||f.status===429)break;
   }
@@ -148,7 +150,8 @@ async function serveManualPage(req,env,deps,p,sha,cacheable){
  }
  if(f?.throttled||f?.status===429)return new Response(JSON.stringify({error:'GitHub image read rate limited'}),{status:429,headers:{'Content-Type':'application/json','Cache-Control':'no-store','Retry-After':String(Math.max(60,Number(f.retry)||0,(Number(f.reset)||0)-Math.floor(Date.now()/1000)+3))}});
  if(f?.status!==200){console.error('MANUAL_IMAGE_HTTP',p.repo,sha.slice(0,12),f?.status);throw new Invalid('GitHub image unavailable (upstream HTTP '+(f?.status||'unknown')+'). Check App access to the private import volume.',502);}
- if(!f.body||f.body.length!==p.size||await deps.shaHex(f.body)!==sha){console.error('MANUAL_IMAGE_INTEGRITY',p.repo,sha.slice(0,12),p.size,f.body?.length);throw new Invalid('GitHub page byte count or SHA-256 mismatch',502);}
+ if(f.body&&f.body.length===p.size){try{f.body=await restoreStorage(f.body,sha);}catch{f.body=null;}}
+ if(!f.body||f.body.length!==p.size){console.error('MANUAL_IMAGE_INTEGRITY',p.repo,sha.slice(0,12),p.size,f.body?.length);throw new Invalid('GitHub page byte count or SHA-256 mismatch',502);}
  if(format==='jpg'&&!(f.body[0]===255&&f.body[1]===216&&f.body[2]===255&&f.body[f.body.length-2]===255&&f.body[f.body.length-1]===217))throw new Invalid('Invalid JPEG page',502);
  if(format==='png'&&![137,80,78,71,13,10,26,10].every((v,i)=>f.body[i]===v))throw new Invalid('Invalid PNG page',502);
  if(cache){const immutable=new Response(f.body,{headers:{...headers,'Cache-Control':'public,max-age=31536000,immutable','X-Manual-Verified-Size':String(p.size)}});deps.ctx.waitUntil(cache.put(key,immutable).catch(e=>console.warn('MANUAL_IMAGE_CACHE_WRITE',String(e?.message||e))));}
@@ -310,7 +313,7 @@ export async function manualRoute(req,env,deps){
    if(inventory.throttled||inventory.status===429)return new Response(JSON.stringify({error:'GitHub page inventory rate limited'}),{status:429,headers:{'Content-Type':'application/json','Cache-Control':'no-store','Retry-After':String(Math.max(60,Number(inventory.retry)||0,(Number(inventory.reset)||0)-Math.floor(Date.now()/1000)+3))}});
    if(inventory.status!==200)throw new Invalid('Cannot verify private volume '+repo+' ('+(inventory.stage||'inventory')+' HTTP '+inventory.status+'). Existing draft retained.',409);
    const missing=idx.pages.filter(p=>inventory.files.get(p.pack?'packs/'+p.pack+'.bin':'pages/'+p.sha+'.'+(p.format??'png'))!==(p.pack?p.packSize:p.size));
-   for(const [digest,group] of packed){if(inventory.blobs?.get('packs/'+digest+'.bin')!==group[0].packGit)throw new Invalid('Packed Git object verification failed for '+digest+'; existing draft retained.',409);}
+   for(const [digest,group] of packed){if(inventory.blobs?.get('packs/'+digest+'.bin')!==group[0].packGit){if(!receipt)throw new Invalid('Packed Git object verification failed for '+digest+'; existing draft retained.',409);const existing=await deps.githubFile(env,repo,'packs/'+digest+'.bin',{ref:inventory.branch,readToken:inventory.readToken});if(existing.status!==200||existing.body?.length!==group[0].packSize)throw new Invalid('Previously registered pack unavailable',409);try{const plain=await restoreStorage(existing.body,digest);const prefix=encoder.encode(`blob ${plain.length}\0`),joined=new Uint8Array(prefix.length+plain.length);joined.set(prefix);joined.set(plain,prefix.length);const oid=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1',joined)),n=>n.toString(16).padStart(2,'0')).join('');if(oid!==group[0].packGit)throw Error('Git object mismatch');}catch{throw new Invalid('Previously registered pack integrity mismatch',409);}}}
    if(missing.length)throw new Invalid('Volume '+repo+' is missing '+missing.length+' indexed page file(s), or their sizes differ. Existing draft retained; no publication. First: '+missing[0].sha,409);
    // New encodings are only enabled in the explicitly reserved browser volume.
    if(idx.pages.some(p=>p.format==='jpg'||p.pack)&&!await db.prepare('SELECT volume FROM manual_browser_volumes_v1 WHERE slug=? AND revision=? AND volume=?').bind(slug,r.revision,body.volume).first())throw new Invalid('JPEG index requires a reserved browser volume',409);
@@ -377,7 +380,8 @@ export async function manualRoute(req,env,deps){
    // Independently verify remote bytes before indexing the upload. An interrupted
    // PUT is recovered by the same content address, not by overwriting a file.
    const check=await deps.githubFile(env,'open-reader',dest);
-   if(check.status!==200||check.body.length!==bytes.length||await deps.shaHex(check.body)!==sha)throw new Invalid('GitHub readback failed; retry same page',502);
+   if(check.status!==200||check.body.length!==bytes.length)throw new Invalid('GitHub readback failed; retry same page',502);
+   try{await restoreStorage(check.body,sha);}catch{throw new Invalid('GitHub readback failed; retry same page',502);}
    const saved=await db.prepare("INSERT OR IGNORE INTO manual_pages_v1(slug,sha,width,height,size) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM manual_comics_v1 WHERE slug=? AND status!='deleted')").bind(slug,sha,width,height,bytes.length,slug).run();
    const stored=await db.prepare('SELECT sha,width,height,size FROM manual_pages_v1 WHERE slug=? AND sha=?').bind(slug,sha).first();
    if(!stored)throw new Invalid('Import was deleted while uploading',409);
@@ -404,3 +408,18 @@ export async function manualRoute(req,env,deps){
  }catch(e){const limited=providerFailure(e);if(limited)return limited;if(e instanceof Invalid)return json({error:e.message},e.status);console.error('MANUAL_IMPORT_ERROR',String(e?.message||e));return json({error:'Import storage temporarily unavailable. Existing published comics are unchanged.'},503);}
 }
 
+
+
+// Published page provenance only. Resolve legacy files and modern packs in
+// one bounded catalog query per import; no image bytes or tokens are returned.
+export async function manualEncryptionPlan(env,slug){
+ if(!SLUG.test(slug))throw new Invalid('Invalid imported comic');
+ const db=await ready(env.JOURNEY_DB),r=await row(db,slug);
+ if(!r||r.status!=='published')throw new Invalid('Comic is not published',404);
+ const wanted=new Set(JSON.parse(r.chapters).flatMap(c=>c.pages));
+ const legacy=(await db.prepare('SELECT sha,width,height,size FROM manual_pages_v1 WHERE slug=?').bind(slug).all()).results||[];
+ const current=(await db.prepare('SELECT p.sha,p.width,p.height,p.size,p.repo,p.format,b.pack,b.offset,b.pack_size FROM manual_local_pages_v1 p LEFT JOIN manual_pack_pages_v1 b ON b.slug=p.slug AND b.sha=p.sha WHERE p.slug=?').bind(slug).all()).results||[];
+ const bySha=new Map(current.map(p=>[p.sha,p]));for(const p of legacy)bySha.set(p.sha,{...p,repo:'open-reader',format:'png'});
+ const files=new Map();for(const sha of wanted){const p=locationFor(bySha.get(sha),slug,sha);if(!p)throw new Invalid('Published page missing storage location',503);const item={repo:p.repo,path:p.path,sha:p.pack||sha};const key=p.repo+'/'+p.path;const existing=files.get(key);if(existing&&existing.sha!==item.sha)throw new Invalid('Conflicting storage digest',503);files.set(key,item);}
+ return [...files.values()];
+}

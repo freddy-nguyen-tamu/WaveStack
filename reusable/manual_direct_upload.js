@@ -9,6 +9,9 @@ const encoder=new TextEncoder();
 function indexRecordBytes(p){return encoder.encode(JSON.stringify({...p,pack:'0'.repeat(64),offset:PACK_MAX_BYTES,packSize:PACK_MAX_BYTES,packGit:'0'.repeat(40)})).length+1;}
 const hex=b=>Array.from(new Uint8Array(b),v=>v.toString(16).padStart(2,'0')).join('');
 export const sha256=async bytes=>hex(await crypto.subtle.digest('SHA-256',bytes));
+// Preserve data-URL/module bootstrap compatibility for the existing uploader.
+async function restoreStorage(bytes,sha){if(await sha256(bytes)===sha)return bytes;if(!/^[a-f0-9]{64}$/.test(sha))throw Error('Invalid original digest');const key=await crypto.subtle.importKey('raw',await crypto.subtle.digest('SHA-256',encoder.encode('open-reader-storage-v1:1234')),'AES-CTR',false,['decrypt']);const counter=new Uint8Array(16);for(let i=0;i<12;i++)counter[i]=parseInt(sha.slice(i*2,i*2+2),16);const plain=new Uint8Array(await crypto.subtle.decrypt({name:'AES-CTR',counter,length:32},key,bytes));if(await sha256(plain)!==sha)throw Error('Existing archive integrity mismatch');return plain;}
+
 async function gitBlobId(bytes){const header=new TextEncoder().encode(`blob ${bytes.length}\0`),raw=new Uint8Array(header.length+bytes.length);raw.set(header);raw.set(bytes,header.length);return hex(await crypto.subtle.digest('SHA-1',raw));}
 function base64(bytes){const chunks=[];for(let i=0;i<bytes.length;i+=16384)chunks.push(String.fromCharCode(...bytes.subarray(i,i+16384)));return btoa(chunks.join(''));}
 export function waitSeconds(r,n,now=Date.now()){
@@ -88,20 +91,20 @@ export class DirectUpload{
   for(let i=0;i<4;i++){
    let existing=await this.git('GET',path,null,true);if(existing.status===404&&i<3){await this.pause(500*2**i);continue;}
    if(!existing.ok)throw Error(`GitHub readback HTTP ${existing.status}`);
-   try{let actual=new Uint8Array(await existing.arrayBuffer());if(actual.length!==bytes.length||await sha256(actual)!==digest){if(/(?:application\/(?:[\w.+-]+\+)?json|text\/json)/i.test(existing.headers.get('Content-Type')||'')){let data;try{data=JSON.parse(new TextDecoder().decode(actual));}catch{}if(data?.type==='file'&&data.encoding==='base64'&&typeof data.content==='string'&&data.content.length<18*1024*1024)actual=Uint8Array.from(atob(data.content.replace(/\s/g,'')),c=>c.charCodeAt(0));}if(actual.length!==bytes.length||await sha256(actual)!==digest)throw Error('GitHub image/index integrity mismatch. No publication performed.');}return;}
+   try{let actual=new Uint8Array(await existing.arrayBuffer());if(actual.length!==bytes.length||await sha256(actual)!==digest){if(/(?:application\/(?:[\w.+-]+\+)?json|text\/json)/i.test(existing.headers.get('Content-Type')||'')){let data;try{data=JSON.parse(new TextDecoder().decode(actual));}catch{}if(data?.type==='file'&&data.encoding==='base64'&&typeof data.content==='string'&&data.content.length<18*1024*1024)actual=Uint8Array.from(atob(data.content.replace(/\s/g,'')),c=>c.charCodeAt(0));}if(actual.length!==bytes.length)throw Error('GitHub image/index integrity mismatch. No publication performed.');if(await sha256(actual)!==digest){if(!path.startsWith('packs/')&&!path.startsWith('pages/'))throw Error('GitHub index integrity mismatch. No publication performed.');await restoreStorage(actual,digest);}}return await gitBlobId(actual);}
    catch(e){last=e;if(!transient(e)||i===3)throw e;await this.pause(500*2**i);}
   }throw last||Error('GitHub readback unavailable');
  }
  async uploadPack(group){
   const bytes=new Uint8Array(group.reduce((n,x)=>n+x.bytes.length,0));let offset=0;
   for(const item of group){bytes.set(item.bytes,offset);offset+=item.bytes.length;}
-  const digest=await sha256(bytes),packGit=await gitBlobId(bytes);this.report(`Uploading ${group.length} pages as one ${(bytes.length/1048576).toFixed(2)} MiB batch`);
+  const digest=await sha256(bytes);let packGit=await gitBlobId(bytes);this.report(`Uploading ${group.length} pages as one ${(bytes.length/1048576).toFixed(2)} MiB batch`);
   const path='packs/'+digest+'.bin';
   if(this.reusePacks.has(digest)){
    const response=await this.git('GET',path,null,true);if(!response.ok)throw Error('Existing packed batch readback HTTP '+response.status);
-   let actual=new Uint8Array(await response.arrayBuffer());if(actual.length!==bytes.length||await sha256(actual)!==digest){let m;try{m=JSON.parse(new TextDecoder().decode(actual));if(m?.type==='file'&&m.encoding==='base64'&&typeof m.content==='string'&&m.content.length<18*1024*1024)actual=Uint8Array.from(atob(m.content.replace(/\s/g,'')),c=>c.charCodeAt(0));}catch{}if(actual.length!==bytes.length||await sha256(actual)!==digest)throw Error('Existing pack integrity mismatch');}
+   let actual=new Uint8Array(await response.arrayBuffer());if(actual.length!==bytes.length||await sha256(actual)!==digest){let m;try{m=JSON.parse(new TextDecoder().decode(actual));if(m?.type==='file'&&m.encoding==='base64'&&typeof m.content==='string'&&m.content.length<18*1024*1024)actual=Uint8Array.from(atob(m.content.replace(/\s/g,'')),c=>c.charCodeAt(0));}catch{}if(actual.length!==bytes.length)throw Error('Existing pack integrity mismatch');await restoreStorage(actual,digest);}packGit=await gitBlobId(actual);
    this.size-=bytes.length;this.reusePacks.delete(digest);
-  }else await this.verified(path,bytes,digest);
+  }else packGit=await this.verified(path,bytes,digest);
   offset=0;for(const {p,bytes:part} of group){Object.assign(p,{pack:digest,offset,packSize:bytes.length,packGit});offset+=part.length;}
 
  }
@@ -130,9 +133,10 @@ export class DirectUpload{
   }
  }
  async close(){if(this.token){const t=this.token;this.token=null;try{await timedFetch('https://api.github.com/installation/token',{method:'DELETE',credentials:'omit',headers:{Authorization:'Bearer '+t.token,Accept:'application/vnd.github+json'}},5000);}catch{/* short-lived token expires; never persist it */}}}
- async add(rendered){const bytes=new Uint8Array(await rendered.blob.arrayBuffer()),sha=await sha256(bytes);if(!bytes.length||bytes.length>12*1024*1024)throw Error('Image exceeds storage ceiling');if(this.known.has(sha))return this.known.get(sha);const format=rendered.format||'png';if(!['png','jpg'].includes(format))throw Error('Invalid page format');if(this.registration||this.shouldRegister())await this.register();const path='pages/'+sha+'.'+format;let reuse=this.reuse.has(sha+'.'+format);if(!reuse&&this.size+bytes.length>this.volumeLimit&&this.size){await this.register();await this.close();this.batch='ch-'+crypto.randomUUID().replaceAll('-','');this.volume=null;this.size=0;this.reuse.clear();this.reusePacks.clear();}await this.access();if(reuse){const old=await this.git('GET',path,null,true);if(!old.ok)throw Error('Previously uploaded page unavailable (HTTP '+old.status+'). Existing draft retained.');let actual=new Uint8Array(await old.arrayBuffer());if(actual.length!==bytes.length||await sha256(actual)!==sha){let m;try{m=JSON.parse(new TextDecoder().decode(actual));if(m?.type==='file'&&m.encoding==='base64'&&typeof m.content==='string'&&m.content.length<18*1024*1024)actual=Uint8Array.from(atob(m.content.replace(/\s/g,'')),c=>c.charCodeAt(0));}catch{}if(actual.length!==bytes.length||await sha256(actual)!==sha)throw Error('Previously uploaded page integrity mismatch');}}else if(this.pack.length&&(this.packBytes+bytes.length>this.packLimit)){await this.flushPack();}
+ async add(rendered){const bytes=new Uint8Array(await rendered.blob.arrayBuffer()),sha=await sha256(bytes);if(!bytes.length||bytes.length>12*1024*1024)throw Error('Image exceeds storage ceiling');if(this.known.has(sha))return this.known.get(sha);const format=rendered.format||'png';if(!['png','jpg'].includes(format))throw Error('Invalid page format');if(this.registration||this.shouldRegister())await this.register();const path='pages/'+sha+'.'+format;let reuse=this.reuse.has(sha+'.'+format);if(!reuse&&this.size+bytes.length>this.volumeLimit&&this.size){await this.register();await this.close();this.batch='ch-'+crypto.randomUUID().replaceAll('-','');this.volume=null;this.size=0;this.reuse.clear();this.reusePacks.clear();}await this.access();if(reuse){const old=await this.git('GET',path,null,true);if(!old.ok)throw Error('Previously uploaded page unavailable (HTTP '+old.status+'). Existing draft retained.');let actual=new Uint8Array(await old.arrayBuffer());if(actual.length!==bytes.length||await sha256(actual)!==sha){let m;try{m=JSON.parse(new TextDecoder().decode(actual));if(m?.type==='file'&&m.encoding==='base64'&&typeof m.content==='string'&&m.content.length<18*1024*1024)actual=Uint8Array.from(atob(m.content.replace(/\s/g,'')),c=>c.charCodeAt(0));}catch{}if(actual.length!==bytes.length)throw Error('Previously uploaded page integrity mismatch');await restoreStorage(actual,sha);}}else if(this.pack.length&&(this.packBytes+bytes.length>this.packLimit)){await this.flushPack();}
  const p={sha,width:rendered.width,height:rendered.height,size:bytes.length,format};
  if(!reuse){this.pack.push({p,bytes});this.packBytes+=bytes.length;this.size+=bytes.length;}
  this.pending.set(sha,p);this.indexBytes+=indexRecordBytes(p);this.known.set(sha,p);return p;}
 }
+
 

@@ -255,8 +255,11 @@ def read_remote_chapters(owner: str, repo: str, env: dict, trusted_manifests: di
                 # Prove each byte on GitHub is recoverable, not merely listed.
                 for image, path in zip(images, image_paths):
                     blob = _git(work, env, "show", f"{tip}:{path}", binary=True)
-                    if hashlib.sha256(blob).hexdigest() != image["sha256"].lower():
-                        raise ArchiveInventoryError(f"GitHub SHA-256 mismatch: {repo}/{path}")
+                    from .comic_storage_codec import restore_storage
+                    try:
+                        blob = restore_storage(blob, image["sha256"].lower())
+                    except ValueError as exc:
+                        raise ArchiveInventoryError(f"GitHub SHA-256 mismatch: {repo}/{path}") from exc
                     if isinstance(image.get("bytes"), int) and image["bytes"] != len(blob):
                         raise ArchiveInventoryError(f"GitHub file-size mismatch: {repo}/{path}")
             chapters.append({"chapter_id": ident, "manifest": manifest,
@@ -265,4 +268,5 @@ def read_remote_chapters(owner: str, repo: str, env: dict, trusted_manifests: di
             bar.update(len(chapters), detail=f'{ident} checked')
         bar.complete('all remote manifests checked')
         return chapters
+
 

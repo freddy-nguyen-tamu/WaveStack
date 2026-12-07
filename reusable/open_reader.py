@@ -528,6 +528,8 @@ def _reader_hash(root):
     files.update(courses_hash_inputs(root))
     from .open_reader_tribute import hash_inputs as tribute_hash_inputs
     files.update(tribute_hash_inputs(root))
+    from .open_reader_encrypt import hash_inputs as encrypt_hash_inputs
+    files.update(encrypt_hash_inputs(root))
     return sha(canonical(files))
 
 
@@ -1255,6 +1257,8 @@ def stage_worker_assets(root, registry, stage, *, partial_records=None):
     stage_courses(root, stage)
     from .open_reader_tribute import stage_assets as stage_tribute
     stage_tribute(root, stage)
+    from .open_reader_encrypt import stage_assets as stage_encrypt
+    stage_encrypt(root, stage)
     from .open_reader_tierlists import stage_save_queue
     stage_save_queue(root, stage)
     partitions.stage_metadata(stage)
@@ -2174,3 +2178,4 @@ def publish(engine, db, *, dry_run=False):
         print(f'OPEN-READER URL: {url}', flush=True)
         print(f'COMPLETED: {len(registry["comics"])} comics are verified in one Worker.', flush=True)
         return url
+

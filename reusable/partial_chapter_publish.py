@@ -124,8 +124,17 @@ def _github_put_verified(engine, owner, token, path, raw):
         response = engine.github_http('GET', target + '?ref=main', token)
         if response.status_code == 200:
             data = response.json()
-            if data.get('type') != 'file' or data.get('sha') != expected_sha:
-                raise RuntimeError('Private GitHub partial path conflicts with different content: '+path)
+            if data.get('type') != 'file':
+                raise RuntimeError('Private GitHub partial path is not a file: '+path)
+            if data.get('sha') != expected_sha:
+                from .comic_storage_codec import restore_storage
+                got = engine.github_http('GET', target + '?ref=main', token, headers={'Accept':'application/vnd.github.raw+json'})
+                try:
+                    if got.status_code != 200 or _git_blob_sha(got.content) != data.get('sha'):
+                        raise ValueError('Git object mismatch')
+                    restore_storage(got.content, hashlib.sha256(raw).hexdigest())
+                except ValueError as exc:
+                    raise RuntimeError('Private GitHub partial path conflicts with different content: '+path) from exc
             return True
         if response.status_code == 404:
             return False
@@ -195,7 +204,14 @@ def _github_batch_verified(engine, owner, token, files):
             for path,raw in group:
                 existing=old.get(path)
                 if existing and existing!=(b'100644',b'blob',expected[path]):
-                    raise RuntimeError('Private GitHub partial path conflicts with different content: '+path)
+                    from .comic_storage_codec import restore_storage
+                    try:
+                        if existing[:2] != (b'100644', b'blob'):
+                            raise ValueError('Not a regular blob')
+                        restore_storage(g('show',head+':'+path), hashlib.sha256(raw).hexdigest())
+                        expected[path] = existing[2]
+                    except ValueError as exc:
+                        raise RuntimeError('Private GitHub partial path conflicts with different content: '+path) from exc
                 if not existing:pending.append((path,raw))
             if not pending:return
             g('read-tree',head);paths=[]
@@ -299,8 +315,13 @@ def _recover_remote_partial(engine, owner, token, slug, chapter, missing, local_
         raw = result.content
         if not isinstance(raw, bytes) or len(raw) != meta['size'] or not 32 <= len(raw) <= MAX_PANEL_BYTES:
             raise RuntimeError('GitHub partial image length mismatch: ' + path)
-        if hashlib.sha256(raw).hexdigest() != expected_hash or _git_blob_sha(raw) != meta['sha']:
-            raise RuntimeError('GitHub partial image hash mismatch: ' + path)
+        if _git_blob_sha(raw) != meta['sha']:
+            raise RuntimeError('GitHub partial image Git object mismatch: ' + path)
+        from .comic_storage_codec import restore_storage
+        try:
+            raw = restore_storage(raw, expected_hash)
+        except ValueError as exc:
+            raise RuntimeError('GitHub partial image hash mismatch: ' + path) from exc
         try:
             with Image.open(io.BytesIO(raw)) as image:
                 width, height = image.size
@@ -381,3 +402,4 @@ def publish_partial_checkpoints(root, engine, owner, token, *, only_slug=None):
               f'({len(remote)} recovered remotely); {row["total"]} known positions; '
               'missing slots kept as placeholders',flush=True)
     return records
+

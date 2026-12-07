@@ -96,8 +96,12 @@ def validate_github_samples(engine, owner, token, registry):
             path=im['github']['path']
             url=(f'{engine.GITHUB_API}/repos/{owner}/{repo}/contents/' + '/'.join(quote(p,safe='') for p in path.split('/')))
             resp=engine.github_http('GET',url,token,headers={'Accept':'application/vnd.github.raw+json'})
-            if resp.status_code!=200 or hashlib.sha256(resp.content).hexdigest()!=im['sha256']:
-                raise RuntimeError(f'GitHub streaming source failed byte integrity: {repo}/{path} (HTTP {resp.status_code})')
+            from .comic_storage_codec import restore_storage
+            try:
+                if resp.status_code!=200: raise ValueError('HTTP failure')
+                restore_storage(resp.content, im['sha256'])
+            except ValueError as exc:
+                raise RuntimeError(f'GitHub streaming source failed byte integrity: {repo}/{path} (HTTP {resp.status_code})') from exc
         print(f'open-reader: GitHub streaming source validated {repo} ({len(images)} indexed panels; two sampled)',flush=True)
     return groups
 
@@ -107,3 +111,4 @@ def catalog(registry):
         {'slug':slug,'title':comic['title'],'chapters':[
             {'id':ch['id'],'title':ch['title'],'count':len(ch['images'])}
             for ch in comic['chapters']]} for slug,comic in sorted(registry['comics'].items())]}
+

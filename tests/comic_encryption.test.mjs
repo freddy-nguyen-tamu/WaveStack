@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import {webcrypto} from 'node:crypto';
+if(!globalThis.crypto)globalThis.crypto=webcrypto;
+import {digest,convertStorage,inspectStorage,restoreStorage} from '../reusable/encrypt/codec.mjs';
+import {GitArchive,nativePlan,safePlan,gitSha} from '../reusable/encrypt/git.mjs';
+const bytes=new Uint8Array([137,80,78,71,13,10,26,10,...Array(128).fill(99)]),sha=await digest(bytes);
+const cipher=await convertStorage(bytes,sha,true);assert.equal(cipher.bytes.length,bytes.length);assert.notDeepEqual(cipher.bytes,bytes);assert.deepEqual(await restoreStorage(cipher.bytes,sha),bytes);assert.equal((await convertStorage(cipher.bytes,sha,true)).changed,false);assert.deepEqual((await convertStorage(cipher.bytes,sha,false)).bytes,bytes);assert.equal((await convertStorage(bytes,sha,false)).changed,false);
+const corrupt=cipher.bytes.slice();corrupt[5]^=1;await assert.rejects(restoreStorage(corrupt,sha),/integrity/);
+const repo='comic-vol-001',path='chapters/1/0001.png',row={repo,path,sha};assert.deepEqual(nativePlan('comic',{chapters:[{images:[{url:'https://comic-vol-001.pages.dev/'+path,sha256:sha},{placeholder:true}]}]}),[row]);assert.throws(()=>safePlan('comic',[{...row,repo:'other-vol-001'}]));assert.throws(()=>safePlan('comic',[{...row,path:'chapters/../0001.png'}]));
+let stored=bytes,puts=0,priv=true,failAfterWrite=false;
+const fetcher=async(url,opts)=>{const u=new URL(url);if(u.pathname.endsWith('/'+repo))return Response.json({name:repo,private:priv,owner:{login:'owner'},default_branch:'main'});if(u.pathname.includes('/git/blobs/')){assert.equal(u.pathname.split('/').pop(),await gitSha(stored));return new Response(stored);}if(u.pathname.includes('/contents/')){const old=await gitSha(stored);if(opts.method==='PUT'){const data=JSON.parse(opts.body);assert.equal(data.sha,old);stored=Uint8Array.from(atob(data.content),c=>c.charCodeAt(0));puts++;if(failAfterWrite){failAfterWrite=false;throw new TypeError('simulated connection loss after commit');}return Response.json({content:{sha:await gitSha(stored)}});}return Response.json({type:'file',path,size:stored.length,sha:old});}throw Error('Unexpected '+url);};
+const git=new GitArchive('owner','fixture',{fetcher,pause:async()=>{}});assert.equal(await git.process(row,null),false);failAfterWrite=true;assert.equal(await git.process(row,true),true);assert.equal(puts,1);assert.equal(await git.process(row,true),true);assert.equal(puts,1);assert.equal(await git.process(row,null),true);assert.equal(await git.process(row,false),false);assert.equal(puts,2);assert.deepEqual(stored,bytes);
+priv=false;await assert.rejects(new GitArchive('owner','fixture',{fetcher}).repo(repo),/non-private/);
+console.log('PASS codec round trip, exact digest, wrong bytes, path isolation, private repo gate, idempotence, ambiguous committed write recovery');
