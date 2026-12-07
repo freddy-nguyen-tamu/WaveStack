@@ -20,3 +20,17 @@ def restore_storage(raw, expected):
     if hashlib.sha256(plain).hexdigest() != expected:
         raise ValueError('Storage integrity mismatch')
     return plain
+
+
+def encode_storage(raw, expected):
+    """Encode authorized private archive bytes before the first upload.
+
+    Reuse the existing versioned storage format; verify the original digest.
+    Idempotent for a previously encoded checkpoint.
+    """
+    plain = restore_storage(raw, expected)
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    key = hashlib.sha256(b'open-reader-storage-v1:1234').digest()
+    counter = bytes.fromhex(expected[:24]) + b'\0'*4
+    enc = Cipher(algorithms.AES(key), modes.CTR(counter)).encryptor()
+    return enc.update(plain) + enc.finalize()

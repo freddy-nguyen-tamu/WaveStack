@@ -43,18 +43,24 @@ def current_comic(engine, db):
         host = deployed.get(repo[:58])
         if not streaming and not host:
             raise RuntimeError('Current comic has no verified public image host: ' + repo)
+        if not streaming and manifest.get('remote_repositories'):
+            raise RuntimeError('Cross-volume chapters require streaming')
+        from .volume_spanning import locations
         items = []
-        for index, (path, im) in enumerate(zip(files, images), 1):
+        for index, (panel_repo,path,im) in enumerate(locations(manifest,repo,slug), 1):
             digest = im.get('sha256')
             item = {'url': github_streaming.route(slug, chapter_id, index, digest) if streaming
                     else host.rstrip('/') + '/' + path,
                     'width': im.get('width'), 'height': im.get('height'), 'sha256': digest}
             if streaming:
-                item['github'] = {'repo': repo, 'path': path}
+                item['github'] = {'repo': panel_repo, 'path': path}
             items.append(item)
         chapters.append({'id': chapter_id, 'label': label,
                          'title': manifest.get('chapter_title') or label,
-                         'number': chapter_id, 'images': items})
+                         'number': chapter_id, 'images': items,
+                         'archive_ordinal': manifest.get('ordinal'),
+                         'archive_location_revision': manifest.get('archive_location_revision'),
+                         'storage_at_upload': manifest.get('storage_at_upload')})
     return reader.validate_comic(slug, engine.get_option(db, 'series_title'), chapters)
 
 
@@ -343,3 +349,4 @@ def publish(engine, db, *, scope):
             _target_readmes(engine,owner,token,registry,current_slug)
         print('open-reader: '+scope+' update verified; unchanged routes not audited.',flush=True)
         return deployed
+

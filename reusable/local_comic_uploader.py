@@ -206,6 +206,9 @@ class GitHub:
                 require(self.git(['rev-parse','refs/heads/verified'],verify)==commit,'Remote verification fetched a different commit')
                 for path,sha,size in files:
                     b=self.git(['show',commit+':'+path],verify,binary=True)
+                    if path.startswith('pages/'):
+                        from .comic_storage_codec import restore_storage
+                        b=restore_storage(b,sha)
                     require(len(b)==size and digest(b)==sha,'Remote SHA-256 mismatch: '+path)
                 return
             except (GitError,subprocess.TimeoutExpired) as e:
@@ -285,7 +288,7 @@ class UploadJob:
                 dest='pages/'+p['sha']+'.png';src=self.root/j['id']/'spool'/p['sha']
                 require(src.is_file() and src.stat().st_size==p['size'],'Missing local staged page')
                 if dest not in paths:
-                    raw=src.read_bytes();require(digest(raw)==p['sha'],'Local staged page checksum mismatch: '+p['sha']);atomic(repo/dest,raw);paths.append(dest)
+                    raw=src.read_bytes();require(digest(raw)==p['sha'],'Local staged page checksum mismatch: '+p['sha']);from .comic_storage_codec import encode_storage;atomic(repo/dest,encode_storage(raw,p['sha']));paths.append(dest)
             paths.append(index)
             self.github.git(['add','--',*paths],repo)
             # A crash after commit but before checkpoint: inspect HEAD and index.
@@ -327,7 +330,7 @@ class UploadJob:
                 if w.get('published'):continue
                 endpoint='/api/manual-comics/'+w['slug']
                 if not w.get('initialized'):
-                    receipt=self.site.request(endpoint+'/local-init','POST',{'owner':self.github.owner,'metadata':w['metadata']})
+                    receipt=self.site.request(endpoint+'/local-init','POST',{'owner':self.github.owner,'metadata':w['metadata'],'storage_default':'encoded-v1'})
                     require(receipt['revision']==w['revision'],'Import revision changed before upload');w['initialized']=True;self.save(j)
                 if w.get('pending'):self.flush(j,w)
                 for i,p in enumerate(w['flat']):
@@ -529,4 +532,5 @@ def main():
             try:app.preview.close()
             finally:app.render_lock.release()
 if __name__=='__main__':main()
+
 

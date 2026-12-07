@@ -37,6 +37,7 @@ def stage_save_queue(root,stage):
     # Only trusted generated application shells, never archived user HTML.
     candidates=[stage/'index.html',stage/'tribute/index.html',stage/'courses/index.html',stage/'fable/index.html',stage/'add-comic/index.html',stage/'arcade/index.html',stage/'games/index.html']
     candidates.extend(stage.glob('comics/*/overview/index.html'))
+    candidates.append(stage/'manual-reader-template/overview/index.html')
     for path in candidates:
         if not path.is_file():continue
         html=path.read_text(encoding='utf-8')
@@ -101,4 +102,5 @@ def stage_parent_navigation(stage):
             return t
         edit(folder/'index.html',arcade)
     (stage/'arcade-parent-back.js').write_text('''(()=>{const a=document.getElementById("or-arcade-back"),exit=document.getElementById("exit");if(!a||!exit)return;a.addEventListener("click",e=>{if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.button!==0)return;e.preventDefault();if(!exit.disabled&&!document.getElementById("player").hidden)exit.click();else if(confirm("Return to Games? The current game may not be saved."))location.assign("/games/");});})();''',encoding='utf-8')
+
 

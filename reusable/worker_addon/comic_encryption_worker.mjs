@@ -68,5 +68,5 @@ export async function encryptionRoute(req,env,deps){
    }
   }
   return json({error:'Unknown encryption operation'},404);
- }catch(e){const failure=e.githubFailure;if(failure?.throttled){const r=json({error:'GitHub App rate limit'},429);r.headers.set('Retry-After',failure.retry||String(Math.max(60,Math.ceil(Number(failure.reset||0)-Date.now()/1000)+5)));return r;}return json({error:String(e?.message||e).slice(0,300)},failure?.status===401?401:503);}
+ }catch(e){const failure=e.githubFailure;if(failure?.throttled){const r=json({error:'GitHub App rate limit'},429);r.headers.set('Retry-After',failure.retry||String(Math.max(60,Math.ceil(Number(failure.reset||0)-Date.now()/1000)+5)));return r;}return json({error:String(e?.message||e).slice(0,300)},[400,401,403,404,422].includes(Number(failure?.status))?Number(failure.status):503);}
 }

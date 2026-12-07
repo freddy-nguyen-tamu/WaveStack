@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import {randomUUID} from 'node:crypto';
+const source=fs.readFileSync(new URL('../reusable/manual_import_browser.js',import.meta.url),'utf8');
+const html=fs.readFileSync(new URL('../reusable/manual_import_browser.html',import.meta.url),'utf8');
+assert.match(html,/<option value="pages" selected>/);
+const controls=Object.fromEntries(Object.entries({'pages-per':'20','files-per':'1','pdf-width':'1800','image-limit':'0','group-mode':'pages','pdf-mode':'separate','chapters-per-pdf':'1','pdf-format':'jpg','image-format':'auto'}).map(([k,v])=>[k,{value:v,addEventListener(event,fn){this[event]=fn;}}]));
+controls.editor={scrollIntoView(){}};
+const ctx=vm.createContext({crypto:{randomUUID},document:{getElementById:k=>controls[k]},confirm:()=>true,URL:{revokeObjectURL(){}},console});
+vm.runInContext(source.slice(source.indexOf('/* First-party'),source.indexOf('bindGroupingControls();\n$(\'files\')')),ctx);
+vm.runInContext(`let lastNotice='';notice=msg=>{lastNotice=msg};setBusy=v=>{busy=v};pdfPages=async f=>f.pages;closePdf=async()=>{};bindGroupingControls();`,ctx);
+const run=s=>vm.runInContext(s,ctx), json=s=>JSON.parse(JSON.stringify(run(s)));
+const a={name:'Hello Jadoo.pdf',type:'application/pdf',pages:Array.from({length:106},(_,i)=>i+1)};
+const b={name:'B.pdf',type:'application/pdf',pages:Array.from({length:7},(_,i)=>'b'+i)};
+const sizes='works.map(w=>w.chapters.map(c=>c.pages.length))', ordered='works.flatMap(w=>w.chapters.flatMap(c=>c.pages))';
+async function prep(inputs=[a]){ctx.inputs=inputs;run('files=inputs.slice();works=[];editSlug=null');await run('prepare()');}
+await prep();assert.deepEqual(json(sizes),[[20,20,20,20,20,6]]);assert.deepEqual(json(ordered),a.pages);
+controls['chapters-per-pdf'].value='4';controls['chapters-per-pdf'].input();assert.equal(controls['group-mode'].value,'pdf-chapters');await prep();assert.deepEqual(json(sizes),[[27,27,26,26]]);assert.deepEqual(json(ordered),a.pages);
+controls['pdf-mode'].value='combined';await prep([a,b]);assert.deepEqual(json(sizes),[[27,27,26,26,2,2,2,1]]);assert.deepEqual(json(ordered),[...a.pages,...b.pages]);
+controls['pages-per'].value='10';controls['pages-per'].input();await prep();assert.deepEqual(json(sizes),[[10,10,10,10,10,10,10,10,10,10,6]]);
+controls['group-mode'].value='auto';await prep();assert.deepEqual(json(sizes),[[106]]);
+controls['files-per'].value='1';controls['files-per'].input();await prep([a,b]);assert.deepEqual(json(sizes),[[106,7]]);
+controls['group-mode'].value='single';await prep([a,b]);assert.deepEqual(json(sizes),[[113]]);
+controls['group-mode'].value='pdf-chapters';controls['chapters-per-pdf'].value='107';await prep();assert.deepEqual(json(sizes),[]);assert.match(run('lastNotice'),/cannot fill 107/);assert.equal(run('files.length'),1);
+console.log('PASS: 8 browser preview scenarios; default 106-page split, fixed count, combined PDFs, edited count selection, legacy modes, and invalid split');

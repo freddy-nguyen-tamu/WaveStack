@@ -35,7 +35,7 @@ REGISTRY_INDEX = 'registry-parts/index.json'
 PRIVATE_REGISTRY_PART_BYTES = 4 * 1024 * 1024
 PRIVATE_REGISTRY_FORMAT = 'open-reader-registry-parts-v1'
 SLUG_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$')
-VOLUME_RE = re.compile(r'^([a-z0-9-]+)-vol-(\d{3})$')
+VOLUME_RE = re.compile(r'^([a-z0-9-]+)-vol-(\d{3,16})$')
 READER_RE = re.compile(r'^([a-z0-9-]+)-reader$')
 
 
@@ -90,8 +90,15 @@ def normalize_chapters(chapters):
             images.append(record)
         title = str(chapter.get('title') or chapter.get('label') or f'Chapter {ident}').strip()
         label = str(chapter.get('label') or title).strip()
-        result.append({'id': ident, 'number': str(chapter.get('number') or ident),
-                       'title': title[:320], 'label': label[:320], 'images': images})
+        record = {'id': ident, 'number': str(chapter.get('number') or ident),
+                  'title': title[:320], 'label': label[:320], 'images': images}
+        if type(chapter.get('archive_ordinal')) is int and chapter['archive_ordinal'] >= 0:
+            record['archive_ordinal'] = chapter['archive_ordinal']
+        if type(chapter.get('archive_location_revision')) is int and chapter['archive_location_revision']>0:
+            record['archive_location_revision']=chapter['archive_location_revision']
+        if chapter.get('storage_at_upload') == 'encoded-v1':
+            record['storage_at_upload'] = 'encoded-v1'
+        result.append(record)
     return result
 
 
@@ -145,6 +152,9 @@ def merge_comics(a, b):
     order = list(dict.fromkeys([str(ch['id']) for ch in
                                 (b['chapters'] if len(b['chapters']) >= len(a['chapters']) else a['chapters'])] +
                                [str(ch['id']) for ch in a['chapters'] + b['chapters']]))
+    ordinals = [by_id[ident].get('archive_ordinal') for ident in order]
+    if all(type(n) is int and n >= 0 for n in ordinals) and len(set(ordinals)) == len(order):
+        order.sort(key=lambda ident: by_id[ident]['archive_ordinal'])
     return validate_comic(a['slug'], b.get('title') or a['title'],
                           [by_id[ident] for ident in order],
                           sources=a.get('legacy_urls', []) + b.get('legacy_urls', []))
@@ -223,12 +233,15 @@ def local_candidates(engine):
                     if not files or not images or len(files) != len(images):
                         complete = False
                         break
+                    if not streaming and manifest.get('remote_repositories'):
+                        raise ValueError('Cross-volume chapters require streaming')
                     items = []
-                    for index, (file, image) in enumerate(zip(files, images),1):
+                    from .volume_spanning import locations
+                    for index, (panel_repo,file,image) in enumerate(locations(manifest,image_repo,slug),1):
                         digest = image.get('sha256')
                         if streaming:
                             items.append({'url': github_streaming.route(slug,row['chapter_id'],index,digest),
-                                          'github':{'repo':image_repo,'path':file},
+                                          'github':{'repo':panel_repo,'path':file},
                                           'width':image.get('width'), 'height':image.get('height'),
                                           'sha256':digest})
                         else:
@@ -237,7 +250,10 @@ def local_candidates(engine):
                                           'sha256': digest})
                     chapters.append({'id': row['chapter_id'], 'label': row['label'],
                                      'title': manifest.get('chapter_title') or row['label'],
-                                     'number': row['chapter_id'], 'images': items})
+                                     'number': row['chapter_id'], 'images': items,
+                                     'archive_ordinal': manifest.get('ordinal'),
+                             'archive_location_revision': manifest.get('archive_location_revision'),
+                                     'storage_at_upload': manifest.get('storage_at_upload')})
                 if not complete:
                     engine.event('OPEN_READER_LOCAL_INCOMPLETE', db=str(path), series=slug,
                                  reason='missing volume host or invalid manifest')
@@ -374,19 +390,26 @@ def _volume_manifest_candidates(engine, owner, token, repos, page_projects, exis
             paths = manifest.get('remote_files', [])
             if len(pages) != len(paths) or not pages:
                 raise RuntimeError(f'Incomplete chapter metadata in {repo}/{filepath}')
+            from .volume_spanning import locations
+            locs = locations(manifest,repo,slug)
+            if not streaming and manifest.get('remote_repositories'):
+                raise RuntimeError('Cross-volume chapters require streaming')
             chapter_id = str(manifest.get('chapter_id') or filepath.split('/')[1])
             chapters.append({'id': chapter_id,
                              'number': chapter_id,
                              'title': manifest.get('chapter_title') or manifest.get('label') or f'Chapter {chapter_id}',
                              'label': manifest.get('label') or f'Chapter {chapter_id}',
+                             'archive_ordinal': manifest.get('ordinal'),
+                             'archive_location_revision': manifest.get('archive_location_revision'),
+                             'storage_at_upload': manifest.get('storage_at_upload'),
                              'images': [({'url': github_streaming.route(slug,chapter_id,i,im['sha256']),
-                                           'github':{'repo':repo,'path':p},
+                                           'github':{'repo':panel_repo,'path':p},
                                            'sha256':im['sha256'],'width':im.get('width'),'height':im.get('height')}
                                           if streaming else
                                           {'url': host.rstrip('/') + '/' + p,
                                            'sha256':im['sha256'],'width':im.get('width'),
                                            'height':im.get('height')})
-                                         for i,(p,im) in enumerate(zip(paths,pages),1)]})
+                                         for i,(panel_repo,p,im) in enumerate(locs,1)]})
         # Do not mistake lexicographic filename order for episode order.
         chapters.sort(key=lambda c: (0, int(c['id'])) if c['id'].isdigit() else (1, c['id']))
         comic = validate_comic(slug, slug.replace('-', ' ').title(), chapters)
@@ -922,6 +945,7 @@ def stage_worker_assets(root, registry, stage, *, partial_records=None):
     _stage_registry(stage, payload)
     summary = {'comics': [{'slug': slug, 'title': comic['title'],
                            'chapters': len(comic['chapters']),
+                           'storage_default': all(ch.get('storage_at_upload') == 'encoded-v1' for ch in comic['chapters']),
                            'route': f'/comics/{slug}/overview/'}
                           for slug, comic in sorted(registry['comics'].items())]}
     (stage / 'library.json').write_bytes(canonical(summary))

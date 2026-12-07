@@ -191,13 +191,15 @@ def _git_with_live_progress(command: list[str], work: Path, env: dict,
         stop_progress(display, 'INTERRUPTED')
         raise
 
-def remote_tip(owner: str, repo: str, env: dict) -> str:
+def remote_tip(owner: str, repo: str, env: dict, *, allow_empty=False) -> str:
     """Cheap existence/branch check; does not download comic image contents."""
     with tempfile.TemporaryDirectory(prefix="comic-inventory-tip-") as tmp:
         work = Path(tmp)
         out = _git(work, env, "ls-remote", f"https://github.com/{owner}/{repo}.git", "refs/heads/main",
                    progress_label=f'GitHub checking remote commit: {repo}')
         if not out:
+            if allow_empty:
+                return ""
             raise ArchiveInventoryError(f"The expected GitHub repo {owner}/{repo} has no main branch")
         return out.split()[0]
 
@@ -224,6 +226,7 @@ def read_remote_chapters(owner: str, repo: str, env: dict, trusted_manifests: di
         paths = set(raw_tree.splitlines())
         manifest_paths = sorted(p for p in paths if p.startswith("chapters/") and p.endswith("/manifest.json"))
         chapters = []
+        external = {}
         bar = Progress(f'Checking GitHub chapter manifests: {repo}',
                        total=len(manifest_paths), unit='chapters', interval=3.0)
         for manifest_path in manifest_paths:
@@ -238,8 +241,25 @@ def read_remote_chapters(owner: str, repo: str, env: dict, trusted_manifests: di
                     not isinstance(image_paths, list) or len(images) != len(image_paths)):
                 raise ArchiveInventoryError(f"Incomplete remote chapter manifest: {repo}/{manifest_path}")
             root = manifest_path.rsplit("/", 1)[0] + "/"
-            if any(not isinstance(path, str) or not path.startswith(root) or path not in paths
-                   for path in image_paths):
+            from .volume_spanning import locations
+            try:
+                panel_locations = locations(manifest, repo)
+            except ValueError as exc:
+                raise ArchiveInventoryError(str(exc)) from exc
+            def source_for(volume):
+                if volume == repo:
+                    return work, tip, paths
+                if volume not in external:
+                    other = work / ('volume-'+volume)
+                    other.mkdir()
+                    _git(other,env,'init','-q','-b','main')
+                    _git(other,env,'remote','add','origin',f'https://github.com/{owner}/{volume}.git')
+                    _git(other,env,'fetch','--depth=1','--filter=blob:limit=65536','origin','main',progress_label=f'Cross-volume chapter metadata: {volume}')
+                    ref = _git(other,env,'rev-parse','FETCH_HEAD')
+                    listed = set(_git(other,env,'ls-tree','-r','--name-only',ref).splitlines())
+                    external[volume]=(other,ref,listed)
+                return external[volume]
+            if any(not path.startswith(root) or path not in source_for(volume)[2] for volume,path,_ in panel_locations):
                 raise ArchiveInventoryError(f"Remote image path missing/unsafe: {repo}/{manifest_path}")
             if len(image_paths) != len(set(image_paths)):
                 raise ArchiveInventoryError(f"Duplicate page path in remote manifest: {repo}/{manifest_path}")
@@ -253,8 +273,9 @@ def read_remote_chapters(owner: str, repo: str, env: dict, trusted_manifests: di
                                    only_title_metadata_changed(previous, manifest))
             if not previously_verified:
                 # Prove each byte on GitHub is recoverable, not merely listed.
-                for image, path in zip(images, image_paths):
-                    blob = _git(work, env, "show", f"{tip}:{path}", binary=True)
+                for volume,path,image in panel_locations:
+                    src,ref,_=source_for(volume)
+                    blob = _git(src, env, "show", f"{ref}:{path}", binary=True)
                     from .comic_storage_codec import restore_storage
                     try:
                         blob = restore_storage(blob, image["sha256"].lower())

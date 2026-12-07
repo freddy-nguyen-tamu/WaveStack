@@ -329,7 +329,7 @@ export async function browserImportToken(env,repo,marker) {
   const data=await mintGithubToken(env,{repository_ids:[info.id],permissions:{contents:'write'}});
   if(!Array.isArray(data.repositories)||data.repositories.length!==1||data.repositories[0].id!==info.id||data.permissions?.contents!=='write'||Object.entries(data.permissions||{}).some(([k,v])=>!['contents','metadata'].includes(k)&&v!=='none'))throw Error('GitHub did not confirm repository-scoped write access');
   if(typeof info.default_branch!=='string'||!info.default_branch)throw Error('Private import repository has no default branch');
-  return {token:data.token,expires_at:data.expires_at,owner,repo,branch:info.default_branch};
+  return {token:data.token,expires_at:data.expires_at,owner,repo,branch:info.default_branch,repository_size_kib:Number.isSafeInteger(info.size)&&info.size>=0?info.size:undefined};
 }
 // Dedicated private history repository. No browser token, no automatic repo
 // creation, no expansion of image-upload path allowlists. Check visibility

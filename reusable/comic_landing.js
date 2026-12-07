@@ -40,8 +40,45 @@
    }finally{bitmap.close()}
  }
  file.onchange=async()=>{const generation=++selection;selected=null;save.disabled=true;if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=null;setPreview(currentCover?artwork.src:null);const chosen=file.files?.[0];if(!chosen)return;status.textContent='Preparing artwork…';try{const blob=await encodeCover(chosen);if(generation!==selection||!editor.open)return;selected=blob;objectUrl=URL.createObjectURL(blob);setPreview(objectUrl);save.disabled=false;status.textContent='Ready to save.';}catch(e){if(generation===selection)status.textContent=e.message||'Could not open image.'}};
- async function changeArtwork(method){if(busy||ORSave.pending(saveKey)||method==='PUT'&&!selected)return;setBusy(true);try{await ORSave.enqueue({key:saveKey,label:'Artwork: '+slug,path:artworkUrl,method,...(method==='PUT'?{raw:selected}:{body:{}})});editor.close();}catch(e){status.textContent=e.message;}finally{setBusy(false)}}
- const handled=new Set();window.ORSave?.subscribe(jobs=>{$('#edit-artwork').disabled=ORSave.pending(saveKey);for(const j of jobs)if(j.key===saveKey&&j.state==='done'&&!handled.has(j.id)){handled.add(j.id);revision=Date.now();showCover();}});
+ const artworkFeedback=document.createElement('p');
+ artworkFeedback.className='meta';artworkFeedback.setAttribute('role','status');artworkFeedback.setAttribute('aria-live','polite');
+ artworkFeedback.hidden=true;$('#edit-artwork').after(artworkFeedback);
+ function feedback(message){artworkFeedback.textContent=message;artworkFeedback.hidden=!message;}
+ async function directArtwork(method,blob){
+   const {quotaFetch}=await import('/manual-direct-upload.js');
+   const response=await quotaFetch(artworkUrl,{method,credentials:'same-origin',cache:'no-store',...(method==='PUT'?{headers:{'Content-Type':'image/jpeg'},body:blob}:{})},30000);
+   const result=await response.json().catch(()=>null);
+   if(!response.ok||result?.ok!==true)throw Error(result?.error||'Artwork save failed (HTTP '+response.status+')');
+   return result;
+ }
+ async function changeArtwork(method){
+   const queue=window.ORSave;
+   if(busy||queue?.pending(saveKey)||method==='PUT'&&!selected)return;
+   const blob=selected;setBusy(true);status.textContent='Saving artwork…';
+   try{
+     let usable=!!queue;
+     if(usable&&queue.ensureReady){try{await queue.ensureReady()}catch{usable=false}}
+     if(usable){
+       // Once enqueue has been attempted, never send an independent duplicate
+       // request: the queue may have persisted the job before an ACK was lost.
+       await queue.enqueue({key:saveKey,label:'Artwork: '+slug,path:artworkUrl,method,...(method==='PUT'?{raw:blob}:{body:{}})});
+       feedback('Artwork save queued.');
+     }else{
+       await directArtwork(method,blob);revision=Date.now();showCover();feedback(method==='PUT'?'Artwork saved.':'Artwork removed.');
+     }
+     editor.close();
+   }catch(e){status.textContent=e?.message||'Artwork could not be saved. Try again.';feedback(status.textContent);}
+   finally{setBusy(false)}
+ }
+ const handled=new Set();window.ORSave?.subscribe(jobs=>{
+   $('#edit-artwork').disabled=window.ORSave.pending(saveKey);
+   const latest=jobs.filter(j=>j.key===saveKey).sort((a,b)=>(b.created||0)-(a.created||0))[0];
+   if(!latest)return;
+   if(latest.state==='done'&&!handled.has(latest.id)){handled.add(latest.id);revision=Date.now();showCover();feedback('Artwork saved.');}
+   else if(latest.state==='failed')feedback('Artwork save failed: '+(latest.error||'Open Saves to retry or discard.'));
+   else if(latest.state==='waiting')feedback('Artwork save waiting for provider cooldown.');
+   else if(latest.state==='queued'||latest.state==='running')feedback('Saving artwork…');
+ });
  save.onclick=()=>changeArtwork('PUT');remove.onclick=()=>{if(currentCover&&confirm('Remove this comic’s artwork?'))changeArtwork('DELETE')};
  showCover();
 
@@ -106,5 +143,6 @@
    render();
  }).catch(e=>{$('#chapter-list').textContent='Unable to load chapters: '+String(e.message||e)});
 })();
+
 
 

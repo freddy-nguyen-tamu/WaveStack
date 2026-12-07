@@ -1,0 +1,12 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {auditTree,summarizeRepository,auditRepository} from '../reusable/encrypt/git.mjs';
+const root='a'.repeat(40),sub='b'.repeat(40),blob='c'.repeat(40);
+const file=(path,size=20)=>({path,type:'blob',mode:'100644',size,sha:blob});
+const dir=path=>({path,type:'tree',mode:'040000',sha:sub});
+const info={name:'comic-vol-001',private:true,owner:{login:'owner'},default_branch:'main',size:123};
+function fake(responses){let calls=[];return {calls,owner:'owner',stopped:()=>false,url:(repo,s='')=>repo+s,request:async url=>{calls.push(url);assert.ok(responses[url],url);return {json:async()=>responses[url]};}};}
+test('normal audit needs only repository metadata and one recursive tree',async()=>{const repo=info.name,g=fake({[repo]:info,[repo+'/git/trees/main?recursive=1']:{sha:root,truncated:false,tree:[dir('pages'),file('pages/a'),file('pages/b')]}});const r=await auditRepository(g,repo,new Set(['pages/a','pages/b']));assert.equal(g.calls.length,2);assert.equal(r.files,2);assert.equal(r.liveBytes,40);assert.equal(r.uniqueBytes,20);assert.equal(r.reportedBytes,123*1024);assert.equal(r.issues.length,0);});
+test('truncated recursive listing uses pinned subtrees and caches repeated subtree hashes',async()=>{const repo=info.name,g=fake({[repo+'/git/trees/main?recursive=1']:{sha:root,truncated:true,tree:[]},[repo+'/git/trees/'+root]:{sha:root,truncated:false,tree:[dir('x'),dir('y')]},[repo+'/git/trees/'+sub]:{sha:sub,truncated:false,tree:[file('a')]}});const tree=await auditTree(g,repo,'main');assert.equal(g.calls.length,3);assert.equal(tree.entries.filter(e=>e.type==='blob').length,2);assert.equal(tree.entries.some(e=>e.path==='x/a'),true);assert.equal(tree.entries.some(e=>e.path==='y/a'),true);});
+test('checks indexed paths and limits across entire shared repository',()=>{const tree={sha:root,entries:[file('a',40),file('b',40)],requests:1};const r=summarizeRepository('open-reader',{...info,size:100},tree,new Set(['a','missing']),{repoBytes:1000,objectBytes:30,volumeBytes:1,volumeFiles:1,width:1,depth:50});assert.equal(r.missing.length,1);assert.equal(r.largeObjects,2);assert.equal(r.issues.length,4);assert.ok(!r.issues.some(x=>x.includes('rotation')));});
+test('rejects incomplete fallback rather than undercounting',async()=>{const repo=info.name,g=fake({[repo+'/git/trees/main?recursive=1']:{sha:root,truncated:true,tree:[]},[repo+'/git/trees/'+root]:{sha:root,truncated:true,tree:[]}});await assert.rejects(()=>auditTree(g,repo,'main'),/Incomplete/);});

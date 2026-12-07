@@ -1,3 +1,4 @@
+import {historyRefs,scanHistory} from './history.mjs';
 import {convertStorage,inspectStorage} from './codec.mjs';
 const te=new TextEncoder();
 const hex=b=>Array.from(new Uint8Array(b),v=>v.toString(16).padStart(2,'0')).join('');
@@ -31,25 +32,27 @@ export function nativePlan(slug,manifest,overrides=[]){
  return safePlan(slug,files.concat(overrides));
 }
 export class GitArchive {
- constructor(owner,token,{report=()=>{},stopped=()=>false,fetcher=fetch,pause=sleep,clock=()=>Date.now()}={}){if(!/^[A-Za-z0-9-]{1,39}$/.test(owner)||!token)throw Error('GitHub account/token required');Object.assign(this,{owner,token,report,stopped,fetcher,pause,clock});this.repos=new Map();this.credentials=new Map();this.lastWrite=0;}
+ constructor(owner,token,{report=()=>{},stopped=()=>false,fetcher=fetch,pause=sleep,clock=()=>Date.now(),maxReadCooldowns=Infinity}={}){if(!/^[A-Za-z0-9-]{1,39}$/.test(owner)||!token)throw Error('GitHub account/token required');Object.assign(this,{owner,token,report,stopped,fetcher,pause,clock,maxReadCooldowns});this.repos=new Map();this.credentials=new Map();this.lastWrite=0;}
  clearCredentials(){this.credentials.clear();}
  async access(repo,refresh=false){if(typeof this.token!=='function')return this.token;if(refresh)this.credentials.delete(repo);const old=this.credentials.get(repo);if(old&&Date.parse(old.expires_at)>this.clock()+120000)return old.token;const t=await this.token(repo);if(t?.owner!==this.owner||t.repo!==repo||typeof t.token!=='string'||!t.token||!Number.isFinite(Date.parse(t.expires_at))||Date.parse(t.expires_at)<=this.clock()+120000){const e=Error('Invalid scoped GitHub App credential');e.authFailure=true;throw e;}this.credentials.set(repo,t);return t.token;}
  url(repo,rest=''){return `https://api.github.com/repos/${this.owner}/${repo}${rest}`;}
  async request(url,{method='GET',body,accept='application/vnd.github+json',retry=true}={}){
-  const match=new URL(url).pathname.match(/^\/repos\/([^/]+)\/([^/]+)(?:\/|$)/);if(!match||match[1]!==this.owner||new URL(url).origin!=='https://api.github.com')throw Error('Unexpected GitHub URL');const repo=match[2];let attempt=0,renewed=false;for(;;){
+  const match=new URL(url).pathname.match(/^\/repos\/([^/]+)\/([^/]+)(?:\/|$)/);if(!match||match[1]!==this.owner||new URL(url).origin!=='https://api.github.com')throw Error('Unexpected GitHub URL');const repo=match[2];let attempt=0,throttles=0,renewed=false;for(;;){
    if(this.stopped())throw Error('Stopped; verified commits retained');
    if(method!=='GET'){const wait=1100-(this.clock()-this.lastWrite);if(wait>0)await this.pause(wait);this.lastWrite=this.clock();}
    let response;const credential=await this.access(repo);
-   try{response=await this.fetcher(url,{method,headers:{Authorization:'Bearer '+credential,Accept:accept,'X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});}catch(e){if(method!=='GET'||!retry||attempt++>=4)throw e;await this.pause(1000*2**attempt);continue;}
+   try{response=await this.fetcher(url,{method,headers:{Authorization:'Bearer '+credential,Accept:accept,'X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});}catch(e){if(method!=='GET'||!retry||attempt++>=4)throw e;this.report(`${repo}: network error ${e.name||'Error'}; retry ${attempt} in ${2**attempt}s`,repo);await this.pause(1000*2**attempt);continue;}
    if(response.ok)return response;
    if(response.status===401&&typeof this.token==='function'&&!renewed){renewed=true;await this.access(repo,true);continue;}
    const detail=await response.clone().text().catch(()=>''),retryAfter=response.headers.get('Retry-After'),remaining=response.headers.get('X-RateLimit-Remaining');
    const limited=response.status===429||response.status===403&&(retryAfter||remaining==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(detail));
-   if(limited){const now=this.clock(),numeric=Number(retryAfter),date=Date.parse(retryAfter||''),reset=remaining==='0'?Number(response.headers.get('X-RateLimit-Reset'))*1000:0;
-    const delay=Math.ceil(Math.max(60,Number.isFinite(numeric)?numeric:0,Number.isFinite(date)?(date-now)/1000:0,Number.isFinite(reset)?(reset-now)/1000+5:0,Math.min(3600,60*2**Math.min(attempt++,6))));
-    const until=now+delay*1000;while(this.clock()<until){if(this.stopped())throw Error('Stopped during cooldown; verified commits retained');this.report('GitHub cooldown · '+Math.ceil((until-this.clock())/1000)+' seconds remaining');await this.pause(Math.min(1000,until-this.clock()));}continue;
+   if(limited){if(method==='GET'&&throttles>=this.maxReadCooldowns){const e=Error('GitHub HTTP 429: repeated cooldown; defer read-only repository check');e.status=429;throw e;}const now=this.clock(),numeric=retryAfter!==null&&/^\d+(?:\.\d+)?$/.test(retryAfter)?Number(retryAfter):NaN,date=Number.isFinite(numeric)?NaN:Date.parse(retryAfter||''),reset=remaining==='0'?Number(response.headers.get('X-RateLimit-Reset'))*1000:0;
+    const waits=[numeric,Number.isFinite(date)?(date-now)/1000:NaN,reset>0?(reset-now)/1000+5:NaN].filter(Number.isFinite);
+    const delay=Math.max(1,Math.ceil(waits.length?Math.max(...waits):Math.min(3600,60*2**Math.min(throttles,6))));throttles++;
+    const source=response.headers.get('X-OR-Cooldown-Source')||('GitHub HTTP '+response.status);
+    const until=now+delay*1000;while(this.clock()<until){if(this.stopped())throw Error('Stopped during cooldown; verified commits retained');this.report(`${repo}: ${source} · cooldown ${Math.ceil((until-this.clock())/1000)}s · retry ${throttles}`,repo);await this.pause(Math.min(1000,until-this.clock()));}this.report(`${repo}: cooldown ended; retrying request (${throttles})`,repo);continue;
    }
-   if(method==='GET'&&retry&&[408,500,502,503,504].includes(response.status)&&attempt++<4){await this.pause(1000*2**attempt);continue;}
+   if(method==='GET'&&retry&&[408,500,502,503,504].includes(response.status)&&attempt++<4){this.report(`${repo}: HTTP ${response.status}; retry ${attempt} in ${2**attempt}s`,repo);await this.pause(1000*2**attempt);continue;}
    const err=Error(`GitHub HTTP ${response.status}: ${detail.slice(0,250)}`);err.status=response.status;throw err;
   }
  }
@@ -57,6 +60,24 @@ export class GitArchive {
  contents(row,branch){return this.url(row.repo,'/contents/'+row.path.split('/').map(encodeURIComponent).join('/')+'?ref='+encodeURIComponent(branch));}
  async meta(row,branch){const meta=await (await this.request(this.contents(row,branch),{accept:'application/vnd.github.object+json'})).json();if(meta.type!=='file'||meta.path!==row.path||!/^[a-f0-9]{40}$/.test(meta.sha||'')||!Number.isSafeInteger(meta.size)||meta.size<1)throw Error('Unexpected GitHub file metadata: '+row.path);return meta;}
  async raw(row,meta){const resp=await this.request(this.url(row.repo,'/git/blobs/'+meta.sha),{accept:'application/vnd.github.raw+json'});let bytes=new Uint8Array(await resp.arrayBuffer());if(bytes.length!==meta.size||await gitSha(bytes)!==meta.sha){let b;try{b=JSON.parse(new TextDecoder().decode(bytes))}catch{}if(b?.encoding==='base64'&&typeof b.content==='string')bytes=Uint8Array.from(atob(b.content.replace(/\s/g,'')),x=>x.charCodeAt(0));if(bytes.length!==meta.size||await gitSha(bytes)!==meta.sha)throw Error('GitHub blob readback mismatch: '+row.path);}return bytes;}
+ async processBatch(rows,desired){
+  if(!rows.length)return;
+  const repo=rows[0].repo;if(rows.some(r=>r.repo!==repo))throw Error('Mixed repository batch');
+  const snap=await repositorySnapshot(this,repo),entries=[];
+  const post=async(path,body)=>(await (await this.request(this.url(repo,path),{method:'POST',body,retry:false})).json());
+  for(const row of rows){
+   const meta=await this.meta(row,snap.head),bytes=await this.raw(row,meta),next=await convertStorage(bytes,row.sha,desired);
+   if(!next.changed)continue;
+   const expected=await gitSha(next.bytes),created=await post('/git/blobs',{content:b64(next.bytes),encoding:'base64'});
+   if(created.sha!==expected)throw Error('Blob creation verification failed');entries.push({path:row.path,mode:'100644',type:'blob',sha:expected});
+  }
+  if(!entries.length)return;
+  let tree=snap.tree;for(let i=0;i<entries.length;i+=200){const t=await post('/git/trees',{base_tree:tree,tree:entries.slice(i,i+200)});if(!/^[a-f0-9]{40}$/.test(t.sha||''))throw Error('Invalid new tree');tree=t.sha;}
+  const commit=await post('/git/commits',{message:'Update verified private archive storage',tree,parents:[snap.head]});if(!/^[a-f0-9]{40}$/.test(commit.sha||''))throw Error('Invalid new commit');
+  const branchPath='/git/refs/heads/'+snap.branch.split('/').map(encodeURIComponent).join('/');
+  try{await this.request(this.url(repo,branchPath),{method:'PATCH',body:{sha:commit.sha,force:false},retry:false});}catch(e){if((await repositorySnapshot(this,repo)).head!==commit.sha)throw e;}
+  const verified=await repositorySnapshot(this,repo);if(verified.head!==commit.sha||verified.tree!==tree)throw Error('Batch commit readback failed');
+ }
  async process(row,desired){const branch=await this.repo(row.repo),meta=await this.meta(row,branch),bytes=await this.raw(row,meta);if(desired===null)return (await inspectStorage(bytes,row.sha)).encrypted;
   const next=await convertStorage(bytes,row.sha,desired);if(!next.changed)return desired;
   const expected=await gitSha(next.bytes),url=this.contents(row,branch).split('?')[0];
@@ -68,4 +89,91 @@ export class GitArchive {
   const readback=await this.meta(row,branch);if(readback.sha!==expected||readback.size!==next.bytes.length)throw Error('Remote commit verification failed: '+row.path);
   return desired;
  }
+}
+
+// Metadata-only repository capacity audit. Never fetch a blob or rewrite a ref.
+export const AUDIT_LIMITS=Object.freeze({volumeBytes:700*1024**2,volumeFiles:18000,repoBytes:10_000_000_000,objectBytes:100*1024**2,width:3000,depth:50});
+export async function auditTree(git,repo,branch){
+ const get=async(ref,recursive=false)=>{const r=await git.request(git.url(repo,'/git/trees/'+encodeURIComponent(ref)+(recursive?'?recursive=1':'')));const t=await r.json();if(!/^[a-f0-9]{40}$/.test(t.sha||'')||!Array.isArray(t.tree)||typeof t.truncated!=='boolean')throw Error('Invalid Git tree metadata');return t;};
+ const first=await get(branch,true);if(!first.truncated)return {sha:first.sha,entries:first.tree,requests:1};
+ // Pin traversal to the immutable root tree, not a moving branch. Reuse
+ // identical subtree responses, but count each directory occurrence.
+ const cache=new Map(),entries=[],stack=[{sha:first.sha,prefix:''}];let requests=1;
+ while(stack.length){if(git.stopped())throw Error('Stopped');const {sha,prefix}=stack.pop();let tree=cache.get(sha);if(!tree){tree=await get(sha);requests++;if(tree.sha!==sha||tree.truncated)throw Error('Incomplete non-recursive Git tree; audit cannot verify this repository');cache.set(sha,tree);}
+  for(const e of tree.tree){if(typeof e.path!=='string'||!e.path||e.path.includes('/'))throw Error('Invalid subtree path');const path=prefix+e.path;entries.push({...e,path});if(e.type==='tree'){if(!/^[a-f0-9]{40}$/.test(e.sha||''))throw Error('Invalid subtree identity');stack.push({sha:e.sha,prefix:path+'/'});}}
+ }
+ return {sha:first.sha,entries,requests};
+}
+export function summarizeRepository(repo,info,tree,indexed,limits=AUDIT_LIMITS){
+ const entries=new Map(),dirs=new Map(),objects=new Map(),issues=[];let liveBytes=0,files=0,maxFile=0,maxWidth=0,maxDepth=0,nonstandard=0,largeObjects=0;
+ if(!Number.isSafeInteger(info.size)||info.size<0)throw Error('GitHub repository size is unavailable');
+ for(const e of tree.entries){if(typeof e.path!=='string'||!e.path||entries.has(e.path))throw Error('Invalid or duplicate tree path');entries.set(e.path,e);const parts=e.path.split('/'),parent=parts.slice(0,-1).join('/');maxWidth=Math.max(maxWidth,dirs.set(parent,(dirs.get(parent)||0)+1).get(parent));maxDepth=Math.max(maxDepth,e.type==='tree'?parts.length:parts.length-1);
+  if(e.type==='tree')continue;if(e.type!=='blob'){nonstandard++;continue;}if(!Number.isSafeInteger(e.size)||e.size<0||!/^[a-f0-9]{40}$/.test(e.sha||''))throw Error('Invalid Git blob metadata');files++;liveBytes+=e.size;maxFile=Math.max(maxFile,e.size);if(e.size>=limits.objectBytes)largeObjects++;objects.set(e.sha,e.size);
+ }
+ const reportedBytes=info.size*1024,uniqueBytes=[...objects.values()].reduce((a,b)=>a+b,0),missing=[];for(const path of indexed){const e=entries.get(path);if(!e||e.type!=='blob'||!['100644','100755'].includes(e.mode))missing.push(path);}
+ if(reportedBytes>=limits.repoBytes)issues.push('GitHub reported repository size exceeds the 10 GB recommendation');
+ if(repo!=='open-reader'&&liveBytes>limits.volumeBytes)issues.push('Live volume exceeds 700 MiB rotation target');
+ if(repo!=='open-reader'&&files>=limits.volumeFiles)issues.push('Live volume reaches 18,000-file rotation target');
+ if(largeObjects)issues.push(`${largeObjects} live blobs at or above the 100 MiB Git object guard`);
+ if(maxWidth>limits.width)issues.push(`Directory width ${maxWidth} exceeds 3,000-entry recommendation`);
+ if(maxDepth>limits.depth)issues.push(`Directory depth ${maxDepth} exceeds 50-level recommendation`);
+ if(missing.length)issues.push(`${missing.length} indexed paths missing or not regular files`);
+ if(nonstandard)issues.push(`${nonstandard} non-blob entries require manual inspection`);
+ return {repo,branch:info.default_branch,tree:tree.sha,reportedBytes,liveBytes,uniqueBytes,files,indexed:indexed.size,missing,largeObjects,maxFile,maxWidth,maxDepth,requests:tree.requests,issues};
+}
+export function historyBudget(result,limits=AUDIT_LIMITS){
+ const policyFlags=['Accumulated reachable history','Obsolete reachable blobs','Multiple archive commits','History repair requires'];
+ const flags=result.issues.filter(x=>!policyFlags.some(p=>x.startsWith(p)));
+ const dedicated=/^[a-z0-9][a-z0-9-]{0,159}-vol-[0-9]{3,16}$/.test(result.repo);
+ const obsolete=result.historicalOnlyBytes>0||result.historicalOnlyBlobs>0;
+ // A root snapshot also excludes older path versions whose blob happens to
+ // remain live at another path. Such blobs do not inflate unique-byte totals.
+ const multi=result.commits>1;
+ const needsHistory=obsolete||multi;
+ if(result.reachableBlobBytes>limits.repoBytes)flags.push('Accumulated reachable history exceeds 10 GB uncompressed blob budget');
+ if(dedicated&&result.reachableBlobBytes>limits.volumeBytes&&obsolete)flags.push('Accumulated reachable history exceeds 700 MiB archive budget (uncompressed unique blobs)');
+ if(obsolete)flags.push('Obsolete reachable blobs remain in history');
+ if(dedicated&&multi)flags.push('Multiple archive commits; single-snapshot policy');
+ const safe=dedicated&&result.refs===1&&!result.missing.length&&!result.largeObjects&&result.maxDepth<=limits.depth;
+ result.redistributionCandidate=safe&&!result.repo.startsWith('import-')&&(result.liveBytes>limits.volumeBytes||result.files>=limits.volumeFiles||result.maxWidth>limits.width);
+ result.compactionCandidate=safe&&needsHistory&&result.liveBytes<=limits.volumeBytes&&result.files<limits.volumeFiles&&result.maxWidth<=limits.width;
+ if(needsHistory&&!result.compactionCandidate&&!result.redistributionCandidate)flags.push('History repair requires a supported dedicated single-ref volume within live capacity');
+ result.issues=flags;
+ return result;
+}
+export async function commitRoot(git,repo,head){
+ const commit=await (await git.request(git.url(repo,'/git/commits/'+head))).json();
+ if(commit.sha!==head||!/^([a-f0-9]{40})$/.test(commit.tree?.sha||''))throw Error('Invalid commit root tree identity');
+ return commit.tree.sha;
+}
+export async function repositorySnapshot(git,repo){
+ const branch=await git.repo(repo),refs=await historyRefs(git,repo),head=refs.find(r=>r[0]==='refs/heads/'+branch)?.[1];
+ if(!head)throw Error('Default branch missing');
+ const tree=await commitRoot(git,repo,head);
+ return {repo,branch,head,tree,refs:refs.length};
+}
+export async function auditRepository(git,repo,indexed,{history=false,cache=null,objects=null,report=()=>{}}={}){
+ report('Reading repository metadata');
+ const info=await (await git.request(git.url(repo))).json();if(info.private!==true||info.disabled||info.archived||info.name!==repo||info.owner?.login?.toLowerCase()!==git.owner.toLowerCase()||!info.default_branch)throw Error('Unexpected or non-private repository');
+ if(history)report('Checking branch and tag references');
+ const refs=history?await historyRefs(git,repo):null;
+ const key=history?JSON.stringify(['root-tree-v1',info.default_branch,refs,hex(await crypto.subtle.digest('SHA-256',te.encode(JSON.stringify([...indexed].sort()))))]):null;
+ const saved=await cache?.get(repo);if(history&&saved?.key===key){const result={...saved.result,reportedBytes:info.size*1024,cached:true};result.issues=result.issues.filter(x=>!x.startsWith('GitHub reported repository size'));if(result.reportedBytes>=AUDIT_LIMITS.repoBytes)result.issues.push('GitHub reported repository size exceeds the 10 GB recommendation');historyBudget(result);const head=refs.find(r=>r[0]==='refs/heads/'+info.default_branch)?.[1];
+  if(result.head===head&&(!result.compactionCandidate&&!result.redistributionCandidate||await commitRoot(git,repo,head)===result.tree)){report('Unchanged references and index · cached history reused');return result;}
+  report('Cached snapshot identity disagrees with current commit · refreshing this repository only');
+ }
+ const tip=history?refs.find(r=>r[0]==='refs/heads/'+info.default_branch)?.[1]:info.default_branch;if(!tip)throw Error('Default branch missing from reference listing');
+ report('Reading current file tree');
+ const root=history?await commitRoot(git,repo,tip):tip;const tree=await auditTree(git,repo,root);if(history&&tree.sha!==root)throw Error('Current tree metadata identity mismatch');const result=summarizeRepository(repo,info,tree,indexed);
+ if(history){report('Inspecting reachable historical commits and trees');result.head=tip;Object.assign(result,await scanHistory(git,repo,tree,refs,{report,objects}));if(result.largestHistoricalBlob>=AUDIT_LIMITS.objectBytes)result.issues.push('Historical blob at or above 100 MiB');report('Verifying references did not change');const after=await historyRefs(git,repo);if(JSON.stringify(after)!==JSON.stringify(refs))throw Error('Repository refs changed during audit; retry');historyBudget(result);await cache?.set(repo,{key,result});}
+ return result;
+}
+
+// A resume is intentionally not a new audit of previously clean volumes.
+export async function previouslyCleanSummary(repo,indexed,prior){
+ if(!prior?.result||prior.result.repo!==repo||!Array.isArray(prior.result.issues)||prior.result.issues.length||prior.result.compactionCandidate||prior.result.redistributionCandidate||!Number.isSafeInteger(prior.result.commits)||prior.result.commits<1||!Number.isFinite(prior.result.reachableBlobBytes))return null;
+ let key;try{key=JSON.parse(prior.key)}catch{return null;}
+ const fingerprint=hex(await crypto.subtle.digest('SHA-256',te.encode(JSON.stringify([...indexed].sort()))));
+ if(!Array.isArray(key)||key.at(-1)!==fingerprint)return null;
+ return {...prior.result,previouslyClean:true,repaired:false,issues:[]};
 }

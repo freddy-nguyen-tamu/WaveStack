@@ -75,7 +75,7 @@ def audit():
                 raise RuntimeError(f'Worker->GitHub image SHA mismatch: {repo}')
     engine.select_cloudflare_account()
     known={p['name'] for p in engine.list_pages_projects()}
-    victims=sorted(repo for repo in repos if repo in known and re.fullmatch(r'[a-z0-9-]+-vol-\d{3}',repo))
+    victims=sorted(repo for repo in repos if repo in known and re.fullmatch(r'[a-z0-9-]+-vol-\d{3,16}',repo))
     print(f'LIVE VERIFIED: {len(local)} comics, {total} indexed GitHub routes, {len(repos)} origin repositories')
     print(f'Old Pages IMAGE volumes eligible for deletion: {len(victims)}')
     for repo in victims:print('  ',repo)
@@ -97,3 +97,4 @@ def main():
     print('Deleted only verified-obsolete Cloudflare Pages image projects: '+str(len(victims)))
 
 if __name__=='__main__':main()
+

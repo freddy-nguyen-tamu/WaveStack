@@ -42,7 +42,7 @@ def _marker(engine,cfg):
 
 
 def _matches(cfg,name):
-    return bool(re.fullmatch(re.escape(cfg['slug'])+r'-vol-\d{3}',name))
+    return bool(re.fullmatch(re.escape(cfg['slug'])+r'-vol-\d{3,16}',name))
 
 
 def _lookup(engine,owner,token,name):
@@ -228,3 +228,4 @@ def is_retired_redirect(engine,adapter,owner,name,info):
     plan=json.loads(p.read_text(encoding='utf-8'))
     if plan.get('config')!=cfg or plan.get('phase')!='complete' or plan.get('owner','').lower()!=owner.lower(): return False
     return any(r['name']==name and r['backup']==info.get('name') and r['id']==info.get('id') for r in plan['repositories'])
+

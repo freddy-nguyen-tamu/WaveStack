@@ -1,4 +1,4 @@
-import {restoreStorage} from './comic_storage_codec.mjs';
+import {restoreStorage,convertStorage} from './comic_storage_codec.mjs';
 /* Imported comics are separate from the static archive registry. All calls enter
  * after the existing site-wide session check. Only this namespace is writable.
  * GitHub is the image store; D1 contains only metadata and publication pointers. */
@@ -20,6 +20,8 @@ async function ready(db){
  if(!db)throw new Invalid('Import catalog requires the existing Journey D1 binding.',503);
  if(!dbReady.has(db))dbReady.set(db,(async()=>{
   await db.exec("CREATE TABLE IF NOT EXISTS manual_comics_v1 (slug TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL, metadata TEXT NOT NULL, chapters TEXT NOT NULL, updated_at TEXT NOT NULL);");
+  const comicColumns=async()=>((await db.prepare('PRAGMA table_info(manual_comics_v1)').all()).results||[]);
+  if(!(await comicColumns()).some(c=>c.name==='storage_default')){try{await db.exec("ALTER TABLE manual_comics_v1 ADD COLUMN storage_default INTEGER NOT NULL DEFAULT 0");}catch(e){if(!(await comicColumns()).some(c=>c.name==='storage_default'))throw e;}}
   await db.exec("CREATE TABLE IF NOT EXISTS manual_local_pages_v1 (slug TEXT NOT NULL, sha TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, size INTEGER NOT NULL, repo TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'png', PRIMARY KEY(slug,sha));");
   await db.exec("CREATE TABLE IF NOT EXISTS manual_browser_volumes_v1 (slug TEXT NOT NULL, revision INTEGER NOT NULL, batch TEXT NOT NULL, volume INTEGER NOT NULL, marker TEXT NOT NULL, PRIMARY KEY(slug,batch), UNIQUE(slug,volume));");
   await db.exec("CREATE TABLE IF NOT EXISTS manual_pages_v1 (slug TEXT NOT NULL, sha TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(slug,sha));");
@@ -198,8 +200,8 @@ export async function manualRoute(req,env,deps){
   const db=await ready(env.JOURNEY_DB);
   if(lib||api&&!api[1]&&method==='GET'){
    if(method!=='GET')throw new Invalid('Method not allowed',405);
-   const result=await db.prepare(lib?"SELECT slug,title,status,revision,json_array_length(chapters) AS chapter_count FROM manual_comics_v1 WHERE status='published' ORDER BY title,slug":"SELECT slug,title,status,revision,json_array_length(chapters) AS chapter_count FROM manual_comics_v1 WHERE status!='deleted' ORDER BY updated_at DESC").all();
-   const comics=(result.results||[]).map(r=>{return {slug:r.slug,title:r.title,chapters:r.chapter_count,publication:r.status,revision:r.revision,route:`/comics/${r.slug}/overview/`};});
+   const result=await db.prepare(lib?"SELECT slug,title,status,revision,storage_default,json_array_length(chapters) AS chapter_count FROM manual_comics_v1 WHERE status='published' ORDER BY title,slug":"SELECT slug,title,status,revision,storage_default,json_array_length(chapters) AS chapter_count FROM manual_comics_v1 WHERE status!='deleted' ORDER BY updated_at DESC").all();
+   const comics=(result.results||[]).map(r=>{return {slug:r.slug,title:r.title,chapters:r.chapter_count,publication:r.status,revision:r.revision,storage_default:r.storage_default===1,route:`/comics/${r.slug}/overview/`};});
    return json({comics,ready:!!deps.githubConfigured(env),...(lib?{}:{local_upload:true,owner:env.GITHUB_OWNER||null})});
   }
   if(api&&!api[1]&&method==='POST'){
@@ -226,10 +228,10 @@ export async function manualRoute(req,env,deps){
      // Browser re-selection must not silently create another draft for the same title.
      // Local companion keeps its existing contract. The guard is atomic in D1.
      if(body.browser===true){
-      await db.prepare("INSERT OR IGNORE INTO manual_comics_v1(slug,title,status,revision,metadata,chapters,updated_at) SELECT ?,?,'draft',0,?,'[]',? WHERE NOT EXISTS(SELECT 1 FROM manual_comics_v1 WHERE status='draft' AND title=? COLLATE NOCASE)").bind(slug,m.title,JSON.stringify(m),new Date().toISOString(),m.title).run();
+      await db.prepare("INSERT OR IGNORE INTO manual_comics_v1(slug,title,status,revision,metadata,chapters,updated_at,storage_default) SELECT ?,?,'draft',0,?,'[]',?,? WHERE NOT EXISTS(SELECT 1 FROM manual_comics_v1 WHERE status='draft' AND title=? COLLATE NOCASE)").bind(slug,m.title,JSON.stringify(m),new Date().toISOString(),body.storage_default==='encoded-v1'?1:0,m.title).run();
       r=await row(db,slug);
       if(!r){const prior=await db.prepare("SELECT slug FROM manual_comics_v1 WHERE status='draft' AND title=? COLLATE NOCASE ORDER BY updated_at DESC LIMIT 1").bind(m.title).first();if(prior)return json({error:'An unpublished draft with this title already exists. Open it in Manage imported comics and recover its uploaded pages, or choose a different title for a distinct comic.',draft:prior.slug},409);throw new Invalid('Draft creation did not complete',409);}
-     }else{await db.prepare("INSERT OR IGNORE INTO manual_comics_v1(slug,title,status,revision,metadata,chapters,updated_at) VALUES (?,?,'draft',0,?,'[]',?)").bind(slug,m.title,JSON.stringify(m),new Date().toISOString()).run();r=await row(db,slug);}
+     }else{await db.prepare("INSERT OR IGNORE INTO manual_comics_v1(slug,title,status,revision,metadata,chapters,updated_at,storage_default) VALUES (?,?,'draft',0,?,'[]',?,?)").bind(slug,m.title,JSON.stringify(m),new Date().toISOString(),body.storage_default==='encoded-v1'?1:0).run();r=await row(db,slug);}
     }
     if(!r||r.status==='deleted')throw new Invalid('Deleted or unavailable import',409);
     return json(decode(r));
@@ -313,7 +315,7 @@ export async function manualRoute(req,env,deps){
    if(inventory.throttled||inventory.status===429)return new Response(JSON.stringify({error:'GitHub page inventory rate limited'}),{status:429,headers:{'Content-Type':'application/json','Cache-Control':'no-store','Retry-After':String(Math.max(60,Number(inventory.retry)||0,(Number(inventory.reset)||0)-Math.floor(Date.now()/1000)+3))}});
    if(inventory.status!==200)throw new Invalid('Cannot verify private volume '+repo+' ('+(inventory.stage||'inventory')+' HTTP '+inventory.status+'). Existing draft retained.',409);
    const missing=idx.pages.filter(p=>inventory.files.get(p.pack?'packs/'+p.pack+'.bin':'pages/'+p.sha+'.'+(p.format??'png'))!==(p.pack?p.packSize:p.size));
-   for(const [digest,group] of packed){if(inventory.blobs?.get('packs/'+digest+'.bin')!==group[0].packGit){if(!receipt)throw new Invalid('Packed Git object verification failed for '+digest+'; existing draft retained.',409);const existing=await deps.githubFile(env,repo,'packs/'+digest+'.bin',{ref:inventory.branch,readToken:inventory.readToken});if(existing.status!==200||existing.body?.length!==group[0].packSize)throw new Invalid('Previously registered pack unavailable',409);try{const plain=await restoreStorage(existing.body,digest);const prefix=encoder.encode(`blob ${plain.length}\0`),joined=new Uint8Array(prefix.length+plain.length);joined.set(prefix);joined.set(plain,prefix.length);const oid=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1',joined)),n=>n.toString(16).padStart(2,'0')).join('');if(oid!==group[0].packGit)throw Error('Git object mismatch');}catch{throw new Invalid('Previously registered pack integrity mismatch',409);}}}
+   for(const [digest,group] of packed){if(inventory.blobs?.get('packs/'+digest+'.bin')!==group[0].packGit){if(!receipt)throw new Invalid('Packed Git object verification failed for '+digest+'; existing draft retained.',409);const existing=await deps.githubFile(env,repo,'packs/'+digest+'.bin',{ref:inventory.branch,readToken:inventory.readToken});if(existing.status!==200||existing.body?.length!==group[0].packSize)throw new Invalid('Previously registered pack unavailable',409);try{const plain=await restoreStorage(existing.body,digest);const encoded=(await convertStorage(plain,digest,true)).bytes;const blobId=async bytes=>{const prefix=encoder.encode(`blob ${bytes.length}\0`),joined=new Uint8Array(prefix.length+bytes.length);joined.set(prefix);joined.set(bytes,prefix.length);return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1',joined)),n=>n.toString(16).padStart(2,'0')).join('');};if(await blobId(plain)!==group[0].packGit&&await blobId(encoded)!==group[0].packGit)throw Error('Git object mismatch');}catch{throw new Invalid('Previously registered pack integrity mismatch',409);}}}
    if(missing.length)throw new Invalid('Volume '+repo+' is missing '+missing.length+' indexed page file(s), or their sizes differ. Existing draft retained; no publication. First: '+missing[0].sha,409);
    // New encodings are only enabled in the explicitly reserved browser volume.
    if(idx.pages.some(p=>p.format==='jpg'||p.pack)&&!await db.prepare('SELECT volume FROM manual_browser_volumes_v1 WHERE slug=? AND revision=? AND volume=?').bind(slug,r.revision,body.volume).first())throw new Invalid('JPEG index requires a reserved browser volume',409);

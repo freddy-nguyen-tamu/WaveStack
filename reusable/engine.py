@@ -1304,7 +1304,7 @@ def _verify_remote_chapter_tree(remote: str, env: dict, commit: str,
         return len(observed)
 
 
-def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=()):
+def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=(), fragment=False, canonical_manifest=None):
     """Stage images in one Git index batch, then verify remote commit/tree IDs.
 
     This stays provider-agnostic and does not read or modify site adapter state.
@@ -1323,11 +1323,13 @@ def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=(
             raise RuntimeError(f'git {args[0]} failed: {p.stderr[-900:]}')
         return p.stdout.strip()
 
+    if (fragment or canonical_manifest is not None) and additional:
+        raise ValueError("Cross-volume fragment cannot be batched with other chapters")
     entries = [(chapter, files, manifest), *additional]
     for ch, paths, meta in entries:
         if not paths or len(paths) != len(meta.get('images', [])):
             raise RuntimeError('Chapter files/manifest count mismatch; refusing push')
-        if any(path.stat().st_size>CONFIG['github_max_file_bytes'] for path in paths):
+        if any(path.stat().st_size>=CONFIG['github_max_file_bytes'] for path in paths):
             raise RuntimeError('Individual image exceeds GitHub file size limit; local files retained')
     staged_bytes = sum(path.stat().st_size for _, paths, _ in entries for path in paths)
     if staged_bytes > github_push_payload_budget() and len(entries)>1:
@@ -1347,6 +1349,9 @@ def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=(
         expected_blobs = {}
         plans = []
         input_paths, all_remote = [], []
+        from .comic_storage_codec import encode_storage
+        encoded_dir = work / 'encoded-images'
+        encoded_dir.mkdir()
         prefixes = set()
         for chapter, files, manifest in entries:
             prefix = 'chapters/' + safe_slug(chapter.chapter_id, 45) + '/'
@@ -1357,15 +1362,17 @@ def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=(
             for file, image in zip(files, manifest['images']):
                 if not file.is_file() or file.is_symlink() or file.name in ('', '.', '..') or '/' in file.name or '\\' in file.name:
                     raise RuntimeError('Unsafe/missing image staged for GitHub: ' + str(file))
-                digest = hashlib.sha256()
-                count = 0
-                with file.open('rb') as stream:
-                    for block in iter(lambda: stream.read(1024 * 1024), b''):
-                        digest.update(block); count += len(block)
-                if digest.hexdigest() != image.get('sha256') or count != image.get('bytes'):
+                raw = file.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != image.get('sha256') or len(raw) != image.get('bytes'):
                     raise RuntimeError('Image bytes changed after validation: ' + file.name)
+                encoded = encode_storage(raw, image['sha256'])
+                if len(encoded) != len(raw):
+                    raise RuntimeError('Encoded image size changed; refusing upload')
+                staged = encoded_dir / str(len(input_paths))
+                staged.write_bytes(encoded)
                 remote_paths.append(prefix + file.name)
-                input_paths.append(str(file))
+                input_paths.append(str(staged))
+            manifest['storage_at_upload'] = 'encoded-v1'
             all_remote.extend(remote_paths)
             plans.append((chapter, manifest, prefix, remote_paths))
         if len(all_remote) != len(set(all_remote)):
@@ -1404,8 +1411,8 @@ def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=(
         for i, (chapter, manifest, prefix, remote_paths) in enumerate(plans):
             manifest_path = work / f'chapter_manifest_{i}.json'
             manifest['remote_files'] = remote_paths
-            atomic_json(manifest_path, manifest)
-            expected_blobs[prefix + 'manifest.json'] = g('hash-object', '-w', str(manifest_path), cwd=work)
+            atomic_json(manifest_path, canonical_manifest if canonical_manifest is not None else manifest)
+            expected_blobs[prefix + ('part.json' if fragment else 'manifest.json')] = g('hash-object', '-w', str(manifest_path), cwd=work)
         # Preserve the existing one-push fast path. An exceptional single
         # chapter can exceed the push budget; publish its image-only commits
         # first, then the manifest and README last. Discovery ignores folders
@@ -1427,6 +1434,8 @@ def stage_one_chapter(db, repo, chapter, files, manifest, token, *, additional=(
             if staged.returncode:
                 raise RuntimeError('Git batch index update failed: ' + staged.stderr.decode('utf-8', 'replace')[-900:])
             tree = g('write-tree', '--missing-ok', cwd=work)
+            if parent and tree == g('rev-parse', parent + '^{tree}', cwd=work):
+                return parent
             cp_args = ['git', 'commit-tree', tree, '-m', message]
             if parent: cp_args.extend(['-p', parent])
             cp = subprocess.run(cp_args, env=env, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1717,14 +1726,31 @@ def archive_reader_source(db, slug, site_dir, token, reader_url=None):
     return repo, commit
 
 
-def repo_for_chapter(db, slug, projected_bytes, projected_files):
-    repos = db.execute("SELECT name,logical_bytes,file_count FROM repositories ORDER BY name").fetchall()
-    active = next((r for r in reversed(repos) if r[0].startswith(slug + "-vol-")), None)
-    max_bytes = CONFIG["github_repo_target_mib"] * 1024**2
-    if active and active[1] + projected_bytes <= max_bytes and active[2] + projected_files < 18000:
-        return active[0]
-    suffix = max([int(r[0].split("-vol-")[-1]) for r in repos if r[0].startswith(slug + "-vol-")] + [0]) + 1
-    name = f"{slug[:50]}-vol-{suffix:03d}"
+def repo_for_chapter(db, slug, projected_bytes, projected_files, *, remote_usage=None):
+    # A repository name is only a storage address, never a chapter ordinal.
+    prefix = slug + '-vol-'
+    repos = [r for r in db.execute("SELECT name,logical_bytes,file_count FROM repositories")
+             if r[0].startswith(prefix) and r[0][len(prefix):].isdigit()]
+    repos.sort(key=lambda r: int(r[0][len(prefix):]))
+    active = repos[-1] if repos else None
+    from .volume_spanning import HEADROOM, FILE_HEADROOM
+    max_bytes = CONFIG['github_repo_target_mib'] * 1024**2 - HEADROOM
+    if projected_bytes > max_bytes or projected_files >= 18000-FILE_HEADROOM:
+        raise RuntimeError('One chapter exceeds a single archive volume capacity; local files retained. '
+                           'Use the cross-volume chapter staging workflow.')
+    if active:
+        effective = max(active[1], (remote_usage(active[0]) or 0) if remote_usage else 0)
+        if effective + projected_bytes <= max_bytes and active[2] + projected_files < 18000-FILE_HEADROOM:
+            return active[0]
+    suffix = (int(repos[-1][0][len(prefix):]) if repos else 0) + 1
+    while True:
+        if suffix >= 10**16:
+            raise RuntimeError('Archive volume namespace exhausted; local files retained')
+        name = f"{slug[:50]}-vol-{suffix:03d}"
+        if remote_usage is None or remote_usage(name) is None:
+            break
+        # A repository outside the verified local index is not a free slot.
+        suffix += 1
     with db:
         db.execute("INSERT OR IGNORE INTO repositories(name,logical_bytes,file_count,updated_at) VALUES(?,?,?,?)", (name, 0, 0, utc()))
     event("ROTATE_GITHUB_REPOSITORY", next_repository=name, projected_new_bytes=projected_bytes)
@@ -2148,6 +2174,29 @@ def _archive_run_once(db, source_html: Path | None, source_url: str | None, max_
             pending_bytes = pending_files = 0
             pending_repo = None
             batch_cap = github_push_payload_budget()
+            # One metadata lookup per active volume, not one per panel. Refresh
+            # after a successful batch by advancing the local high-water mark.
+            remote_sizes = {}
+            def remote_usage(repo):
+                if repo not in remote_sizes:
+                    owner, token = credential_for_selected(db)
+                    r = github_http('GET', f'{GITHUB_API}/repos/{owner}/{repo}', token)
+                    if r.status_code == 404:
+                        row = db.execute('SELECT logical_bytes,last_sha FROM repositories WHERE name=?', (repo,)).fetchone()
+                        if row and (row[0] or row[1]):
+                            raise RuntimeError('Previously indexed repository unavailable: ' + repo)
+                        remote_sizes[repo] = None
+                    elif r.status_code == 200:
+                        info = r.json()
+                        if info.get('private') is not True or info.get('name') != repo or (info.get('owner') or {}).get('login','').lower() != owner.lower():
+                            raise RuntimeError('Unexpected archive identity: ' + repo)
+                        kib = info.get('size')
+                        if not isinstance(kib, int) or kib < 0:
+                            raise RuntimeError('Invalid repository capacity metadata: ' + repo)
+                        remote_sizes[repo] = kib * 1024
+                    else:
+                        raise RuntimeError(f'GitHub repository capacity lookup HTTP {r.status_code}; local files retained')
+                return remote_sizes[repo]
             def flush_chapters():
                 nonlocal pending_bytes, pending_files, pending_repo, batch_cap
                 if not pending:
@@ -2174,7 +2223,8 @@ def _archive_run_once(db, source_html: Path | None, source_url: str | None, max_
                             db.execute("UPDATE chapters SET repository=?,commit_sha=?,bytes=?,pages_json=?,label=?,status='ARCHIVED_VERIFIED',updated_at=? WHERE chapter_id=?",
                                 (pending_repo, commit, total, json.dumps(manifest), manifest.get('chapter_title') or ch.label, utc(), ch.chapter_id))
                         db.execute("UPDATE repositories SET logical_bytes=logical_bytes+?,file_count=file_count+?,last_sha=?,updated_at=? WHERE name=?",
-                            (sum(x[3] for x in group), sum(len(x[1]) for x in group), commit, utc(), pending_repo))
+                            (sum(x[3] for x in group), sum(len(x[1])+1 for x in group), commit, utc(), pending_repo))
+                    remote_sizes[pending_repo] = max((remote_sizes.get(pending_repo) or 0) + sum(x[3] for x in group), db.execute('SELECT logical_bytes FROM repositories WHERE name=?', (pending_repo,)).fetchone()[0])
                     from .reader_issue_feed import write_issue_feed
                     write_issue_feed(ROOT, ROOT / '.archiver_state' / 'source-issues.json')
                     for ch, files, manifest, total, folder in group:
@@ -2250,17 +2300,25 @@ def _archive_run_once(db, source_html: Path | None, source_url: str | None, max_
                 oversize = [f.name for f in files if f.stat().st_size > PAGES_LIMIT]
                 if oversize:
                     event("CLOUDFLARE_UNPUBLISHABLE_ASSET", chapter=ch.chapter_id, assets=oversize)
+                from .volume_spanning import HEADROOM, FILE_HEADROOM, archive_spanning
+                if (total > CONFIG['github_repo_target_mib'] * 1024**2 - HEADROOM or len(files) >= 18000-FILE_HEADROOM or get_option(db,'volume_spanning_v1:'+ch.chapter_id)):
+                    flush_chapters()
+                    owner, token = credential_for_selected(db)
+                    archive_spanning(sys.modules[__name__],db,slug,ch,files,manifest,folder,token,remote_usage,remote_sizes)
+                    time.sleep(CONFIG['delay_between_chapters_seconds'])
+                    continue
                 if pending:
                     current = db.execute('SELECT logical_bytes,file_count FROM repositories WHERE name=?', (pending_repo,)).fetchone()
                     if (pending_bytes + total > batch_cap or
-                        current[0] + pending_bytes + total > CONFIG['github_repo_target_mib'] * 1024**2 or
-                        current[1] + pending_files + len(files) >= 18000):
+                        max(current[0], remote_usage(pending_repo) or 0) + pending_bytes + total > CONFIG['github_repo_target_mib'] * 1024**2 - HEADROOM or
+                        current[1] + pending_files + len(files)+1 >= 18000-FILE_HEADROOM):
                         flush_chapters()
                 if not pending:
-                    pending_repo = repo_for_chapter(db, slug, total, len(files))
+                    pending_repo = repo_for_chapter(db, slug, total, len(files)+1, remote_usage=remote_usage)
+                    remote_usage(pending_repo)
                 title_chapter = Chapter(ch.chapter_id, manifest.get('chapter_title') or ch.label, ch.url)
                 pending.append((title_chapter, files, manifest, total, folder))
-                pending_bytes += total; pending_files += len(files)
+                pending_bytes += total; pending_files += len(files)+1
                 event('CHAPTER_QUEUED_FOR_GITHUB_BATCH', chapter=ch.chapter_id, chapters=len(pending), bytes=pending_bytes)
                 if pending_bytes >= batch_cap:
                     flush_chapters()
@@ -2976,7 +3034,8 @@ def _reader_chapters_for_publication(rows, deployed_projects):
         title = (manifest.get("chapter_title") or row["label"] or
                  manifest.get("label") or ("Chapter " + row["chapter_id"]))
         chapters.append({"id": row["chapter_id"], "number": row["chapter_id"],
-                         "label": row["label"], "title": title, "images": image_entries})
+                         "label": row["label"], "title": title, "images": image_entries,
+                         "archive_ordinal": manifest.get("ordinal"), "storage_at_upload": manifest.get("storage_at_upload")})
     return chapters
 
 
@@ -3599,10 +3658,21 @@ def reconcile_github_archive(db):
         cache = {}
     full_catalog = _catalog_complete(db) and bool(archived_rows) and all(
         status in ARCHIVED_STATES for _,status,_,_,_ in archived_rows)
+    reserved = set()
+    for (saved_plan,) in db.execute("SELECT value FROM options WHERE key LIKE 'volume_spanning_v1:%'"):
+        plan=json.loads(saved_plan)
+        reserved.update(plan['repos'])
     for repo in repos:
+        if repo in reserved and not any(r==repo for _,r in trusted):
+            # A crash between create and first push leaves an empty repository.
+            # Do not treat it as a verified chapter or reassign its reservation.
+            from .archive_inventory import remote_tip
+            latest=remote_tip(owner,repo,env,allow_empty=True)
+            if not latest:
+                continue
         local_by_id = {chapter_id: manifest for (chapter_id, r), manifest in trusted.items() if r == repo}
         cached = cache.get(repo)
-        fingerprint = _archived_volume_fingerprint(db, repo) if full_catalog else None
+        fingerprint = _archived_volume_fingerprint(db, repo) if full_catalog and not any('remote_repositories' in m for m in local_by_id.values()) else None
         found = None
         if (fingerprint and isinstance(cached, dict)
                 and cached.get('fingerprint') == fingerprint['fingerprint']
@@ -3725,11 +3795,18 @@ def reconcile_github_archive(db):
     # Repository counters are reconstructable from remote manifests, so old
     # sqlite state is not a dependency for avoiding unnecessary repo rotation.
     remote_by_repo = {}
+    manifest_counts = {}
+    from .volume_spanning import locations
     for record in remote_chapters.values():
-        remote_by_repo.setdefault(record["repository"], []).append(record["manifest"])
-    for repo, manifests in remote_by_repo.items():
-        count = sum(len(m["images"]) for m in manifests)
-        size = sum(int(im.get("bytes") or 0) for m in manifests for im in m["images"])
+        m=record['manifest']
+        locs=locations(m,record['repository'])
+        for r, _, im in locs:
+            remote_by_repo.setdefault(r, []).append(im)
+        for r in {r for r,_,_ in locs}:
+            manifest_counts[r]=manifest_counts.get(r,0)+1
+    for repo, images in remote_by_repo.items():
+        count = len(images)+manifest_counts[repo]
+        size = sum(int(im.get("bytes") or 0) for im in images)
         with db:
             db.execute("INSERT OR IGNORE INTO repositories(name,logical_bytes,file_count,updated_at) VALUES(?,?,?,?)",
                        (repo,size,count,utc()))

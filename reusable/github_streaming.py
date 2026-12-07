@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 SHA = re.compile(r'^[a-f0-9]{64}$')
-REPO = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,97}[a-z0-9])?-vol-\d{3}$')
+REPO = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,97}[a-z0-9])?-vol-\d{3,16}$')
 CHAPTER = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$')
 PATH = re.compile(r'^chapters/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$')
 
@@ -78,6 +78,9 @@ def preferred_chapter(candidate,previous):
         return candidate
     if len(candidate.get('images',[])) < len(previous.get('images',[])):
         return previous
+    if [i.get('sha256') for i in candidate['images']]==[i.get('sha256') for i in previous['images']]:
+        a,b=candidate.get('archive_location_revision',0),previous.get('archive_location_revision',0)
+        if a!=b:return candidate if a>b else previous
     if all(i.get('github') for i in previous['images']) and not all(i.get('github') for i in candidate['images']):
         return previous
     return candidate
