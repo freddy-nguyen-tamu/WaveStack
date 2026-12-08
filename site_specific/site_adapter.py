@@ -122,7 +122,7 @@ SOURCE_BROWSER_TRANSPORT = 'extension'
 STATE_STORAGE_MODE = 'scoped'
 TITLE_ADAPTER_VERSION = 'december-eight-native-v1'
 ALLOWED_HOSTS = tuple(dict.fromkeys(urlsplit(v[1]).netloc for v in _SERIES.values()))
-EXTENSION_MATCHES = ('https://truyentuoitho.com/manga/shin-cau-be-but-chi/*','https://www.dede.city/story/ban-cung-lop-dam-dang/*','https://manga18.club/manhwa/freshman/*','https://toonz.to/manga/sweat-and-soap/*','https://toonz.to/manga/sweat-and-soap-3ol8w/*','https://manhwaread.com/manhwa/partner-roulette/*','https://www.fightclass3.com/manga/fight-class-3-chapter-*','https://mangadex.org/chapter/*')
+EXTENSION_MATCHES = ('https://truyentuoitho.com/manga/shin-cau-be-but-chi/*','https://www.dede.city/story/ban-cung-lop-dam-dang/*','https://manga18.club/manhwa/freshman/*','https://toonz.to/manga/sweat-and-soap/*','https://toonz.to/manga/sweat-and-soap-3ol8w*','https://manhwaread.com/manhwa/partner-roulette/*','https://www.fightclass3.com/manga/fight-class-3-chapter-*','https://mangadex.org/chapter/*')
 BRIDGE_IMAGE_HOSTS = ('img.truyentuoitho.com','cdn.manga18.club','scans.lastation.us','api.mangadex.org','uploads.mangadex.org','*.mangadex.network')
 TITLE_SELECTORS = ('h1','.reader--header-manga')
 READER_SELECTORS = (ROOT,)
@@ -134,52 +134,101 @@ SOURCE_CONFIRMED_MISSING_PANELS = {}
 CHAPTER_DOWNLOAD_TRANSPORT = 'ordered-dom'
 # Shin declares a series-level canonical. The native heading and exact live URL
 # prove the chapter; the generic bridge pins the URL and document nonce.
-ORDERED_DOM_DOCUMENT_IDENTITY = 'location' if _SELECTED=='shin-cau-be-but-chi' else 'canonical'
+ORDERED_DOM_DOCUMENT_IDENTITY = 'location' if _SELECTED in ('shin-cau-be-but-chi','sweat-and-soap') else 'canonical'
 # Promote only the current, authorized native lazy slot; no URL changes.
 ORDERED_DOM_NATIVE_EAGER = _SELECTED=='shin-cau-be-but-chi'
 _MD = _HOST == 'mangadex.org'
 
 
 def _last_completion(path):
+    # Read backwards in bounded chunks. Later interrupted/no-op runs do not
+    # erase a successful receipt; current DB and registry must still agree.
     with path.open('rb') as f:
-        f.seek(0,2); end=f.tell(); f.seek(max(0,end-512*1024)); raw=f.read()
-    for line in reversed(raw.splitlines()):
-        try: obj=json.loads(line)
-        except (ValueError,UnicodeError): continue
-        if not isinstance(obj,dict): continue
-        if obj.get('event') in ('RUN_COMPLETE','RUN_PAUSED','QUEUE_SOURCE_GAPS_DEFERRED','SOURCE_BROWSER_UNEXPECTEDLY_CLOSED'):
-            return obj if obj.get('event')=='RUN_COMPLETE' else {}
+        f.seek(0,2)
+        pos=f.tell(); carry=b''
+        while pos:
+            n=min(pos,64*1024); pos-=n; f.seek(pos)
+            lines=(f.read(n)+carry).split(b'\n')
+            carry=lines.pop(0) if pos else b''
+            for line in reversed(lines):
+                try: obj=json.loads(line)
+                except (ValueError,UnicodeError): continue
+                if isinstance(obj,dict) and obj.get('event')=='RUN_COMPLETE':
+                    return obj
     return {}
 
 
-def _local_verified(key, registry, root=_ROOT_PATH):
-    # Local receipts only; never call a remote service or open a source tab.
+def _local_completion(key, root):
+    """Return a local, fully published completion candidate, or None.
+
+    Source identity comes from the queue's scoped state directory and saved
+    chapter URLs, not the queue key or display title. No engine startup,
+    browser, remote API, image hashes or archive inventory are needed.
+    """
     try:
-        origin=registry['worker_url'].rstrip('/')
-        if not re.fullmatch(r'https://open-reader\.[A-Za-z0-9-]+\.workers\.dev',origin): return False
-        comic=registry['comics'][key]
-        ids={str(c['id']) for c in comic['chapters']}
-        d=root/'.archiver_state'/'sites'/_SERIES[key][2]
-        event=_last_completion(d/'events.jsonl')
-        if not (event.get('all_published') is True and event.get('reader_mode')=='shared-worker' and str(event.get('reader_url','')).rstrip('/')==origin): return False
+        _,seed,state_name,pattern,*_ = _SERIES[key]
+        state_slug=re.sub(r'[^a-z0-9]+','-',state_name.casefold()).strip('-')[:60].rstrip('-') or 'comic'
+        d=root/'.archiver_state'/'sites'/state_slug
         dbpath=d/'state.sqlite'
-        if not dbpath.is_file(): return False
-        with contextlib.closing(sqlite3.connect(dbpath.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
-            opts={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM options WHERE key IN ('series_slug','chapter_catalog_complete','chapter_catalog_total')")}
-            rows=db.execute('SELECT chapter_id,url,status,published_url,repository,commit_sha FROM chapters').fetchall()
-        if (not rows or opts.get('series_slug')!=key or opts.get('chapter_catalog_complete') is not True or opts.get('chapter_catalog_total')!=len(rows) or event.get('chapters')!=len(rows) or ids!={str(r[0]) for r in rows}): return False
-        expected_host=urlsplit(_SERIES[key][1]).netloc
-        pattern=_SERIES[key][3]
-        return all(status=='PUBLISHED_VERIFIED' and repo and sha and urlsplit(url).netloc==expected_host and (re.fullmatch(pattern,urlsplit(url).path) if pattern else re.fullmatch(r'/chapter/[0-9a-f-]{36}/?',urlsplit(url).path)) and published==origin+'/comics/'+key+'/?chapter='+quote(str(cid),safe='') for cid,url,status,published,repo,sha in rows)
-    except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,AttributeError): return False
+        if not dbpath.is_file(): return None
+        with contextlib.closing(sqlite3.connect(dbpath.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.2)) as db:
+            db.execute('BEGIN')
+            opts={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM options WHERE key IN ('series_slug','source_url','chapter_catalog_complete','chapter_catalog_total')")}
+            rows=db.execute('SELECT chapter_id,url,status,published_url FROM chapters').fetchall()
+            slug=opts.get('series_slug')
+            if not isinstance(slug,str) or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*',slug): return None
+            if not rows or opts.get('chapter_catalog_complete') is not True or opts.get('chapter_catalog_total')!=len(rows): return None
+            if any(status!='PUBLISHED_VERIFIED' or not published for _,_,status,published in rows): return None
+            deployment=db.execute('SELECT product,production_url,files FROM deployments WHERE project=?',('open-reader:'+slug,)).fetchone()
+        if not deployment or deployment[0]!='shared-worker' or deployment[2]!=len(rows): return None
+        route=deployment[1]
+        match=re.fullmatch(r'(https://open-reader\.[A-Za-z0-9-]+\.workers\.dev)/comics/'+re.escape(slug)+r'/',route or '')
+        if not match: return None
+        origin=match[1]
+        expected=urlsplit(seed)
+        def valid_source(url):
+            p=urlsplit(url)
+            return (p.scheme=='https' and p.netloc==expected.netloc and
+                    bool(re.fullmatch(pattern or r'/chapter/[0-9a-f-]{36}(?:/\d+)?/?',p.path)))
+        if any(not valid_source(url) or published!=route+'?chapter='+quote(str(cid),safe='') for cid,url,_,published in rows): return None
+        if pattern is None:
+            # Shared chapter-UUID routes need the seed to disambiguate series.
+            seed_path=expected.path.rstrip('/')
+            def same_seed(url):
+                return valid_source(url) and re.sub(r'/\d+$','',urlsplit(url).path.rstrip('/'))==seed_path
+            if not (same_seed(opts.get('source_url') or '') or any(same_seed(r[1]) for r in rows)): return None
+        receipt=_last_completion(d/'events.jsonl')
+        if not (receipt.get('all_published') is True and receipt.get('reader_mode')=='shared-worker' and str(receipt.get('reader_url','')).rstrip('/')==origin and receipt.get('chapters')==len(rows)): return None
+        return origin,slug,{str(r[0]) for r in rows}
+    except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,AttributeError):
+        return None
+
+
+def _registry_confirms(candidate, registry):
+    if candidate is None: return False
+    try:
+        origin,slug,ids=candidate
+        if registry['worker_url'].rstrip('/')!=origin: return False
+        published=[str(c['id']) for c in registry['comics'][slug]['chapters']]
+        return len(published)==len(ids) and set(published)==ids
+    except (ValueError,TypeError,KeyError,AttributeError): return False
+
+
+def _local_verified(key, registry, root=_ROOT_PATH):
+    return _registry_confirms(_local_completion(key,root),registry)
 
 
 def _pending_queue(root=_ROOT_PATH):
-    try: registry=json.loads((root/'.archiver_state'/'open_reader_registry.json').read_text(encoding='utf-8'))
-    except (OSError,ValueError): registry={}
+    # Cheap SQLite rejection first; load the local shared registry at most once,
+    # and only when a comic has actually passed its saved completion gate.
+    candidates={key:_local_completion(key,root) for key in _SERIES}
+    registry={}
+    if any(candidates.values()):
+        try: registry=json.loads((root/'.archiver_state'/'open_reader_registry.json').read_text(encoding='utf-8'))
+        except (OSError,ValueError): pass
     result=[]
     for key,row in _SERIES.items():
-        if _local_verified(key,registry,root): print('QUEUE_SKIP_VERIFIED '+row[0]+': no source, GitHub or Cloudflare recheck',flush=True)
+        if _registry_confirms(candidates[key],registry): print('QUEUE_SKIP_VERIFIED '+row[0]+': no source, GitHub or Cloudflare recheck',flush=True)
         else: result.append((key,row[0]))
     return tuple(result)
 
@@ -241,7 +290,7 @@ def _document(raw,url,expected=None):
         if not m or _number(m[1])!=_route_number(u): raise RuntimeError('Shin heading identifies a different volume')
     elif _chapter_url(canon)!=u:
         # Toonz can normalize its short series alias to the observed full slug.
-        if _SELECTED!='sweat-and-soap' or not _chapter_url(canon) or _route_number(canon)!=_route_number(u): raise RuntimeError('Canonical chapter mismatch: '+canon)
+        if _SELECTED!='sweat-and-soap' or not _chapter_url(canon) or urlsplit(_chapter_url(canon)).path.split('/chapter/',1)[-1]!=urlsplit(u).path.split('/chapter/',1)[-1]: raise RuntimeError('Canonical chapter mismatch: '+canon)
     return s,u
 
 
@@ -333,9 +382,126 @@ def _next_native(s,current):
     return next(iter(out),None)
 
 
+# Toonz's series page is the authoritative full list. Reader dropdowns and
+# Flight allChapters currently contain just the opened chapter. Never traverse
+# reader chapters to discover this catalog; native catalog hydration is cheaper.
+def _toonz_series_url(raw,base=None):
+    p=urlsplit(urljoin(base or DEFAULT_START_URL,str(raw or '')))
+    if p.scheme!='https' or p.netloc!=_HOST or p.query or p.fragment:return None
+    if p.path.rstrip('/')!='/manga/sweat-and-soap-3ol8w':return None
+    return 'https://'+_HOST+p.path.rstrip('/')
+
+
+def _toonz_catalog_link(raw,url):
+    s,u=_document(raw,url)
+    links={v for a in s.select('a[href]')
+           if (a.get('aria-label')=='Back to '+TITLE or a.get_text(' ',strip=True)==TITLE)
+           and (v:=_toonz_series_url(a.get('href'),u))}
+    if len(links)!=1:raise RuntimeError('Toonz native series catalog link unavailable or conflicting')
+    return links.pop()
+
+
+def _toonz_catalog_snapshot(raw,url,seed):
+    s=_soup(raw)
+    if not _toonz_series_url(url) or not any(h.get_text(' ',strip=True)==TITLE for h in s.select('h1')):
+        raise RuntimeError('Toonz series catalog document not ready')
+    # Find the smallest native chapter section with its own explicit total.
+    # The SEO description (109) is not the actual list count (123 in the
+    # current catalog, including extras). Do not hardcode either as exact.
+    scopes=[]
+    for h in s.select('h2,h3,[role="heading"]'):
+        if h.get_text(' ',strip=True).casefold()!='chapters':continue
+        for parent in h.parents:
+            if not getattr(parent,'name',None):continue
+            text=parent.get_text(' ',strip=True)
+            counts={int(m) for m in re.findall(r'\b(\d+)\s+chapters?\s+total\b',text,re.I)}
+            counts.update(int(m) for m in re.findall(r'\bShow\s+all\s+(\d+)\s+chapters?\b',text,re.I))
+            if counts and parent.select_one('a[href*="/chapter/"]'):
+                if not any(parent is item[0] for item in scopes):scopes.append((parent,counts))
+                break
+    if len(scopes)!=1:raise RuntimeError('Toonz native chapter list/count not ready')
+    scope,counts=scopes[0]
+    if len(counts)!=1:raise RuntimeError('Conflicting Toonz native catalog totals')
+    total=counts.pop()
+    if total<_MINIMUM:raise RuntimeError('Toonz native chapter total below captured minimum: '+str(total))
+    rows={}
+    for a in scope.select('a[href]'):
+        u=_chapter_url(a.get('href'),url)
+        if not u:continue
+        label=a.get_text(' ',strip=True)
+        m=re.match(r'^Ch(?:apter)?\.?\s*(\d+(?:\.\d+)?)(?=$|[\s:–—-])',label,re.I)
+        if not m:continue # e.g. Start reading / Latest / unrelated controls
+        k=_route_number(u)
+        if _number(m[1])!=k:raise RuntimeError('Toonz native chapter route/label disagree: '+label)
+        label=re.sub(r'\s+\d+\s*p\s*$','',label,flags=re.I).strip()
+        if k in rows and rows[k]!=(label,u):raise RuntimeError('Conflicting Toonz native chapter entries: '+k)
+        rows[k]=(label,u)
+    seed_key=_route_number(seed)
+    if len(rows)>total:raise RuntimeError('Toonz catalog has more unique entries than its native total')
+    if len(rows)==total:
+        if seed_key not in rows or urlsplit(rows[seed_key][1]).path.split('/chapter/',1)[-1]!=urlsplit(seed).path.split('/chapter/',1)[-1]:
+            raise RuntimeError('Toonz complete catalog does not contain the starting release')
+        return total,rows,None
+    buttons=[]
+    # The live catalog advertises 'loading all…' while fetching the list.
+    # Do not click its pre-hydration placeholder before React is ready.
+    if re.search(r'\bloading\s+all\b',scope.get_text(' ',strip=True),re.I):
+        return total,rows,None
+    for b in scope.select('button'):
+        text=b.get_text(' ',strip=True)
+        if re.match(r'^Show\s+all\s+'+str(total)+r'\s+chapters?\b',text,re.I) and not b.has_attr('disabled') and b.get('aria-disabled')!='true':
+            # Bridge compares the actual textContent, not normalized words.
+            exact=b.get_text().strip()
+            if len(exact)<=100:buttons.append(exact)
+    if len(set(buttons))>1 or len(buttons)>1:raise RuntimeError('Ambiguous Toonz expand-catalog controls')
+    return total,rows,buttons[0] if buttons else None
+
+
+def _toonz_browser_catalog(page,seed_url,seed_html,chapter_class,visit):
+    seed=_chapter_url(seed_url)
+    if not seed:raise RuntimeError('Toonz starting chapter URL invalid')
+    try:target=_toonz_catalog_link(seed_html,seed_url)
+    except (RuntimeError,ValueError):target=_await_document(page,_toonz_catalog_link)
+    # Exactly one navigation to the series page, never to chapter 2 for discovery.
+    visit(page,target)
+    deadline=time.monotonic()+45
+    clicked=False;last_progress=None;last_error='catalog hydration pending'
+    while True:
+        try:
+            total,rows,button=_toonz_catalog_snapshot(page.content(),page.url,seed)
+            progress=(len(rows),total)
+            if progress!=last_progress:
+                print(f'NATIVE_TOONZ_SERIES_CATALOG {TITLE}: {len(rows)}/{total}',flush=True)
+                last_progress=progress
+            if len(rows)==total:
+                print(f'NATIVE_MENU_COMPLETE {TITLE}: {total} chapters',flush=True)
+                return [chapter_class(k,*rows[k]) for k in sorted(rows,key=Decimal)]
+            last_error=f'{len(rows)}/{total} native chapter links'
+            if button and not clicked:
+                # Use the existing normal UI operation, exactly once. Never
+                # replay after a potentially successful/ambiguous receipt.
+                clicked=True
+                try:
+                    receipt=page.context.bridge.rpc('catalog_button',{'url':page.url,'selector':'button','text':button},timeout=20)
+                except Exception as exc:
+                    if 'Expected exactly one enabled catalog button; found 0' not in str(exc):raise
+                    clicked=False # browser proved it did not click anything
+                else:
+                    if receipt.get('clicked') is not True:raise RuntimeError('Toonz expand-catalog click unverified')
+                    clicked=True
+        except (RuntimeError,ValueError) as exc:
+            if getattr(exc,'requires_bridge_reconnect',False):raise
+            last_error=str(exc)
+        if time.monotonic()>=deadline:
+            raise RuntimeError('Toonz full series catalog unavailable; no partial catalog saved: '+last_error)
+        time.sleep(.75)
+
+
 def custom_browser_chapters(context,seed_url,seed_html,chapter_class,visit):
     page=context.pages[0] if context.pages else context.new_page()
-    if _SELECTED not in ('sweat-and-soap','fight-class-3'):
+    if _SELECTED=='sweat-and-soap':
+        return _toonz_browser_catalog(page,seed_url,seed_html,chapter_class,visit)
+    if _SELECTED!='fight-class-3':
         try: rows=custom_chapters(seed_html,seed_url,chapter_class)
         except (RuntimeError,ValueError): rows=_await_document(page,lambda raw,url:custom_chapters(raw,url,chapter_class))
         print(f'NATIVE_MENU_COMPLETE {TITLE}: {len(rows)} chapters',flush=True);return rows
@@ -346,15 +512,11 @@ def custom_browser_chapters(context,seed_url,seed_html,chapter_class,visit):
         k=_route_number(u)
         if u in seen or k in ids: raise RuntimeError('Native catalog loop/duplicate chapter')
         seen.add(u);ids.add(k);rows.append(chapter_class(k,_label(s,u),u))
-        if _SELECTED=='sweat-and-soap':
-            desc=s.select_one('meta[name="description"]');m=re.search(r'\b(\d+)\s+chapters\b',str(desc.get('content','')) if desc else '',re.I)
-            if m:minimum=max(minimum,int(m[1]))
-        else:
-            # Visible same-series latest-chapter links give a lower bound on
-            # the ending number; do not stop on a transient missing navigation.
-            for a in s.select('a[href]'):
-                candidate=_chapter_url(a.get('href'),u)
-                if candidate:max_advertised=max(max_advertised,Decimal(_route_number(candidate)))
+        # Visible same-series latest-chapter links give a lower bound on
+        # the ending number; do not stop on a transient missing navigation.
+        for a in s.select('a[href]'):
+            candidate=_chapter_url(a.get('href'),u)
+            if candidate:max_advertised=max(max_advertised,Decimal(_route_number(candidate)))
         print(f'NATIVE_CATALOG {TITLE}: {k} ({len(rows)} found)',flush=True)
         nxt=_next_native(s,u)
         if not nxt and (len(rows)<minimum or Decimal(k)<max_advertised):
@@ -476,6 +638,11 @@ if _MD:
     MANGA_ID, _CAPTURED = _MANGADEX_CAPTURE[_SELECTED]
     PAGE_TOTAL_SELECTORS = (".reader--meta.page",)
     TITLE_SELECTORS = (".reader--header-manga",)
+    # MangaDex uses its native catalog + exact public manifest / decoded-blob
+    # hooks below, not the generated ordered-DOM JavaScript transport.
+    # Keep the declared mode consistent with the script opt-out so preflight
+    # does not demand a generated file that manifest generation removes.
+    CHAPTER_DOWNLOAD_TRANSPORT = 'native'
     CHAPTER_DOWNLOAD_JS = None
     _KNOWN = {v:k for k,v in _CAPTURED.items()}
     _UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'

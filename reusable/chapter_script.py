@@ -200,11 +200,14 @@ def _save_bytes(raw,item,directory,checkpoint,limit,*,via=None):
     return result
 
 
-def _ordered_dom_plan(plan, chapter_url, limit):
+def _ordered_dom_plan(plan, chapter_url, limit=None):
+    # Ordered DOM is a finite, independently cross-checked native catalog.
+    # Do not impose the legacy scanner's arbitrary page count ceiling.
+    # Keep the optional argument for existing callers/tests; it is not a limit.
     if not isinstance(plan,dict) or plan.get('url')!=chapter_url:
         raise RuntimeError('ORDERED_DOM: wrong chapter document')
     items=plan.get('items')
-    if not isinstance(items,list) or not 0<len(items)<=limit or plan.get('total')!=len(items):
+    if not isinstance(items,list) or not items or plan.get('total')!=len(items):
         raise RuntimeError('ORDERED_DOM: incomplete native catalog')
     selectors=set()
     for i,x in enumerate(items,1):
@@ -247,7 +250,7 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
         raise RuntimeError('ORDERED_DOM: unsupported document identity policy')
     if identity!='canonical': payload['document_identity']=identity
     plan=bridge.rpc('script_dom_plan',payload,timeout=40)
-    items=_ordered_dom_plan(plan,url,int(config['max_pages_per_chapter']))
+    items=_ordered_dom_plan(plan,url)
     if plan.get('loaded')==0:
         # Ordered-DOM previously skipped the legacy probe's quiet grace. Give
         # a normally loading reader the same quiet interval before positioning.
@@ -259,7 +262,7 @@ def _acquire_ordered_dom(page,chapter,directory,adapter,config,bridge,event,utc,
             if classify_browser_page(page) in ('challenge','login'):
                 wait_for_manual_source_access(page,url,guard,reason='reader access check during ordered-DOM preparation')
         plan=bridge.rpc('script_dom_plan',payload,timeout=40)
-        items=_ordered_dom_plan(plan,url,int(config['max_pages_per_chapter']))
+        items=_ordered_dom_plan(plan,url)
     expected=getattr(adapter,'script_download_expected',None)
     if not callable(expected) or expected(page.content(),url)!=[(x['key'],x['url']) for x in items]:
         raise RuntimeError('ORDERED_DOM: native HTML catalog differs from plan')

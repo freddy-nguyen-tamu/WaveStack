@@ -1,0 +1,24 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+const src=fs.readFileSync(path.join(__dirname,'../reusable/browser_bridge_extension/background.js'),'utf8');
+const calls=[],listeners={},tabs=[],saved={};let responseBody='',rules=[];
+const chrome={runtime:{lastError:null,id:'test',getManifest:()=>({content_scripts:[{matches:['https://reader.example/*']}],host_permissions:['https://reader.example/*']}),onMessage:{addListener(){}},onStartup:{addListener(){}},onInstalled:{addListener(){}}},tabs:{query(q,cb){cb(tabs)},create(p,cb){const t={id:17,url:p.url};tabs.push(t);calls.push('create');cb(t)},update(id,p,cb){assert.ok(calls.includes('Fetch.enable'));const t=tabs.find(t=>t.id===id);Object.assign(t,p);calls.push('navigate');cb(t)},onRemoved:{addListener(){}}},storage:{local:{get(k,cb){cb(saved)},set(d,cb){Object.assign(saved,d);cb()}}},declarativeNetRequest:{updateSessionRules(p,cb){rules=p.addRules||[];cb()},getSessionRules(cb){cb(rules)}},debugger:{attach(t,v,cb){calls.push('attach');cb()},detach(t,cb){listeners.detach?.(t);cb()},sendCommand(t,m,p,cb){calls.push(m);if(m==='Page.getFrameTree')cb({frameTree:{frame:{id:'main'}}});else if(m==='Fetch.getResponseBody')cb({body:responseBody,base64Encoded:false});else if(m==='Fetch.fulfillRequest'){calls.push(Buffer.from(p.body,'base64').toString('utf8'));cb({})}else cb({})},onEvent:{addListener(fn){listeners.event=fn}},onDetach:{addListener(fn){listeners.detach=fn}}}};
+const box={chrome,console,URL,Map,Set,Promise,Date,JSON,Number,Math,Error,String,setTimeout,clearTimeout,TextEncoder,TextDecoder,btoa,atob};vm.createContext(box);
+vm.runInContext(src.replace('setTimeout(()=>autoConnect(),200);','')+'\nglobalThis.test={pickComicTab,filterReaderInlineScripts,filterPausedReaderDocument};',box);
+const ad=`const products=['promo']; setTimeout(()=>{const overlay=document.createElement('div');overlay.classList.add('advertisement');document.body.appendChild(overlay)},500);`;
+const reader=`window.addEventListener('scroll',()=>{document.querySelector('img').src='page.png'});`;
+const challenge=`const products=['promo']; setTimeout(()=>{const overlay=document.createElement('div');overlay.classList.add('advertisement');document.body.appendChild(overlay);fetch('/captcha')},500);`;
+const html=`<!doctype html><html><head><script>${ad}</script><script>${reader}</script><script>${challenge}</script><script type="application/json">${ad}</script></head><body><img src="a.png"><img src="b.png"></body></html>`;
+const expected=html.replace(`<script>${ad}</script>`,'<script></script>');
+(async()=>{
+ const actual=box.test.filterReaderInlineScripts(html);assert.equal(actual.blocked,1);assert.equal(actual.html,expected);
+ assert.equal(box.test.filterReaderInlineScripts(`<!-- <script>${ad}</script> --><textarea><script>${ad}</script></textarea><template><script>${ad}</script></template>`).blocked,0);
+ await box.test.pickComicTab('reader.example','https://reader.example/chapter/1','test');assert.ok(calls.indexOf('Fetch.enable')<calls.indexOf('navigate'));
+ const event={requestId:'r',frameId:'main',resourceType:'Document',request:{url:'https://reader.example/chapter/1',method:'GET'},responseStatusCode:200,responseHeaders:[{name:'Content-Type',value:'text/html; charset=utf-8'}]};
+ responseBody=html;await box.test.filterPausedReaderDocument(17,event);assert.ok(calls.includes(expected));assert.equal(calls.filter(x=>x==='Fetch.fulfillRequest').length,1);
+ responseBody='<html><script>'+reader+'</script></html>';await box.test.filterPausedReaderDocument(17,event);assert.equal(calls.at(-1),'Fetch.continueRequest');
+ await box.test.filterPausedReaderDocument(17,{...event,frameId:'child'});assert.equal(calls.at(-1),'Fetch.continueRequest');
+ await box.test.filterPausedReaderDocument(17,{...event,responseStatusCode:403});assert.equal(calls.at(-1),'Fetch.continueRequest');
+ await box.test.filterPausedReaderDocument(17,{...event,request:{...event.request,url:'https://other.example/'}});assert.equal(calls.at(-1),'Fetch.continueRequest');
+ console.log('PASS: pre-navigation CDP setup, response rewrite, exact preservation of reader and challenge scripts, nonexecuting markup, out-of-scope and denied responses (mock Chrome API)');
+})().catch(e=>{console.error(e);process.exitCode=1});

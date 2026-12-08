@@ -1,0 +1,17 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+const src=fs.readFileSync(path.join(__dirname,'../reusable/browser_bridge_extension/background.js'),'utf8');
+let rules=[],events=[],tabs=[],saved={},removed;
+const chrome={runtime:{lastError:null,id:'test',getManifest:()=>({content_scripts:[{matches:['https://reader.example/*']}],host_permissions:['https://reader.example/*']}),onMessage:{addListener(){}},onStartup:{addListener(){}},onInstalled:{addListener(){}}},tabs:{query(_q,cb){cb(tabs)},create(p,cb){const t={id:17,url:p.url};tabs.push(t);events.push('create:'+p.url);cb(t)},update(id,p,cb){assert.equal(rules.length,3);assert.ok(rules.every(r=>r.condition.tabIds[0]===id));const t=tabs.find(t=>t.id===id);Object.assign(t,p);events.push('navigate:'+p.url);cb(t)},remove(id,cb){tabs=tabs.filter(t=>t.id!==id);cb();},onRemoved:{addListener(fn){removed=fn;}}},storage:{local:{get(k,cb){cb(saved)},set(d,cb){Object.assign(saved,d);cb()}}},declarativeNetRequest:{updateSessionRules(p,cb){rules=rules.filter(r=>!(p.removeRuleIds||[]).includes(r.id)).concat(p.addRules||[]);events.push('rules');cb()},getSessionRules(cb){cb(rules)}}};
+const box={chrome,console,URL,Map,Set,Promise,Date,JSON,Number,Math,Error,String,setTimeout,clearTimeout};vm.createContext(box);
+vm.runInContext(src.replace('setTimeout(()=>autoConnect(),200);','')+'\nglobalThis.test={pickComicTab,readerRequestRules,disarmReaderFilter,armReaderFilter};',box);
+const match=(rule,url,type,tabId,thirdParty=true)=>{const c=rule.condition;return c.tabIds.includes(tabId)&&(!c.domainType||thirdParty)&&c.resourceTypes.includes(type)&&(!c.requestDomains||c.requestDomains.some(h=>new URL(url).hostname===h||new URL(url).hostname.endsWith('.'+h)))&&(!c.regexFilter||new RegExp(c.regexFilter,'i').test(url));};
+(async()=>{
+const manual={id:8,url:'https://reader.example/chapter/1',active:true};tabs=[manual];
+const t=await box.test.pickComicTab('reader.example','https://reader.example/chapter/1','');assert.equal(t.id,17);assert.deepEqual(events,['create:about:blank','rules','navigate:https://reader.example/chapter/1']);
+const blocked=(url,type,id=17,third=true)=>rules.some(r=>match(r,url,type,id,third));
+assert.ok(blocked('https://a.doubleclick.net/creative.png','image'));assert.ok(blocked('https://other.example/adserver.js?v=3','script'));assert.ok(blocked('https://other.example/collect','ping'));
+assert.ok(!blocked('https://cdn.example/chapter/001.png','image'));assert.ok(!blocked('https://cdn.example/reader.js','script'));assert.ok(!blocked('https://cdn.example/manifest','xmlhttprequest'));assert.ok(!blocked('https://reader.example/advertising.js','script',17,false));assert.ok(!blocked('https://a.doubleclick.net/creative.png','image',8));assert.ok(!blocked('https://a.doubleclick.net/','main_frame'));assert.ok(!blocked('https://captcha.example/verify.js','script'));
+await box.test.disarmReaderFilter(8);assert.equal(rules.length,3);await box.test.disarmReaderFilter(17);assert.equal(rules.length,0);await box.test.armReaderFilter(17);await box.test.armReaderFilter(18);await box.test.disarmReaderFilter(17);assert.ok(rules.every(r=>r.condition.tabIds[0]===18));await box.test.disarmReaderFilter(18);assert.equal(rules.length,0);
+console.log('PASS: pre-navigation installation, manual tab isolation, ad and beacon rules, reader and challenge resources preserved, cleanup and session replacement (mock Chrome API)');
+})().catch(e=>{console.error(e);process.exitCode=1});

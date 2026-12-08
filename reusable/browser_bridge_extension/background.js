@@ -1004,7 +1004,7 @@ async function orderedDomCommand(action,payload,tab) {
       return globalThis.__comicArchiverNativePlan;
     },args:[nonce]}),'ordered DOM plan',10000);
     const envelope=r?.[0]?.result, plan=envelope?.plan;
-    if(envelope?.digest!==payload.digest || plan?.url!==expected || !Array.isArray(plan.items) || !plan.items.length || plan.items.length>2000 || plan.total!==plan.items.length)
+    if(envelope?.digest!==payload.digest || plan?.url!==expected || !Array.isArray(plan.items) || !plan.items.length || plan.total!==plan.items.length)
       throw Error('ORDERED_DOM: invalid or stale installed adapter plan');
     const seen=new Set();
     for(const [i,x] of plan.items.entries()) {
