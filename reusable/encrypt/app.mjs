@@ -1,11 +1,12 @@
 import {retryAuthorization,metadataCache,auditReadWaves} from './history.mjs';
-import {GitArchive,safePlan,nativePlan,auditRepository,repositorySnapshot,previouslyCleanSummary,auditTree,summarizeRepository,AUDIT_LIMITS} from './git.mjs';
+import {GitArchive,safePlan,nativePlan,auditRepository,repositorySnapshot,previouslyCleanSummary,auditTree,summarizeRepository,AUDIT_LIMITS,indexedTree,migrateBatchCheckpoint,receiptKey,receiptMatches} from './git.mjs';
 import {digest} from './codec.mjs';
 import {sampleOrdered,readerSamples,snapshotEvidence,verifyReaderPage} from './diagnostics.mjs';
 import {quotaFetch,limited} from '../manual-direct-upload.js';
 const $=s=>document.querySelector(s),grid=$('#grid'),save=$('#save'),verify=$('#verify'),cancel=$('#cancel'),audit=$('#audit'),progress=$('#progress');
+const visibleSelections=new Map();
 const te=new TextEncoder();let comics=[],artwork=new Map(),states=new Map(),desired=new Map(),dirty=new Set(),owner='',busy=false,stopped=false;
-async function site(url,body){const method=body?'POST':'GET',t=Date.now();logActivity(`${method} ${url} started`);let response;try{response=await fetch(url,{credentials:'same-origin',cache:'no-store',...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});}catch(e){logActivity(`${method} ${url} failed: ${e.name}`);throw e;}logActivity(`${method} ${url} → HTTP ${response.status} (${((Date.now()-t)/1000).toFixed(1)}s)`);if(!response.ok){let detail;try{detail=(await response.json()).error}catch{}throw Error(detail||'Open Reader HTTP '+response.status);}return response.json();}
+async function site(url,body){const method=body?'POST':'GET',t=Date.now();logActivity(`${method} ${url} started`);let response;try{response=await limited(()=>quotaFetch(url,{credentials:'same-origin',cache:'no-store',...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})}),message=>{logActivity(message,'site-quota');if(busy)status(message);},{stage:'Open Reader '+method,retryServer:!body,stopped:()=>busy&&stopped});}catch(e){logActivity(`${method} ${url} failed: ${e.name}`);throw e;}logActivity(`${method} ${url} → HTTP ${response.status} (${((Date.now()-t)/1000).toFixed(1)}s)`);if(!response.ok){let detail;try{detail=(await response.json()).error}catch{}throw Error(detail||'Open Reader HTTP '+response.status);}return response.json();}
 // One in-page progress surface; no notifications per countdown tick. Log
 // event boundaries, not repeated heartbeat text. Never log tokens or bodies.
 const activity=[],activityLast=new Map(),activityLimit=20000;let activityDropped=0,activityPaint=0,paintedCount=0,paintedDropped=-1;
@@ -19,7 +20,7 @@ const logText=()=> (activityDropped?`[${activityDropped} older entries omitted]\
 $('#activity-open').onclick=()=>{$('#activity-dialog').showModal();paintActivity();};$('#activity-close').onclick=()=>$('#activity-dialog').close();$('#activity-copy').onclick=async()=>{try{await navigator.clipboard.writeText(logText());}catch(e){logActivity('Clipboard unavailable; use Download log');}};$('#activity-export').onclick=()=>{const url=URL.createObjectURL(new Blob([logText()],{type:'text/plain'})),a=document.createElement('a');a.href=url;a.download='open-reader-activity.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 function status(s,detail=''){const a=$('#status'),b=$('#detail');if(a.textContent!==s)a.textContent=s;if(b.textContent!==detail)b.textContent=detail;$('#activity-current').textContent=s+(detail?'\n'+detail:'');paintOverall();}
 let currentWork=null;
-function paintOverall(){const el=$('#overall-progress-label');if(!el)return;el.hidden=progress.hidden;el.textContent=progress.hasAttribute('value')?`Overall · ${progress.value.toLocaleString()} / ${progress.max.toLocaleString()} ${currentWork?.mode==='audit'?'repository checks settled or reused':'files fully verified'}`:'Overall · preparing work (total not yet known)';}
+function paintOverall(){const el=$('#overall-progress-label');if(!el)return;el.hidden=progress.hidden;el.textContent=progress.hasAttribute('value')?`Overall · ${progress.value.toLocaleString()} / ${progress.max.toLocaleString()} ${currentWork?.mode==='audit'?'repository checks settled or reused':'files fully verified (mapped so far)'}`:'Overall · preparing work (total not yet known)';}
 function beginWork(repo,total,mode='save'){currentWork={repo,total,processed:0,checkpoint:0,mode};const box=$('#current-work');box.hidden=false;paintWork('Preparing repository');}
 function paintWork(stage,indeterminate=false){if(!currentWork?.repo)return;const {repo,total,processed,checkpoint}=currentWork;const bar=$('#current-progress');bar.max=Math.max(1,total);if(indeterminate)bar.removeAttribute('value');else bar.value=processed;$('#current-progress-label').textContent=`${repo} · ${stage} · ${processed.toLocaleString()} / ${total.toLocaleString()} files processed`;$('#checkpoint-progress').textContent=`Verified remote checkpoint: ${checkpoint.toLocaleString()} / ${total.toLocaleString()} files · overall bar advances after verified remote batches`;}
 function browserProgress(event){if(!currentWork||event.repo!==currentWork.repo)return;const {stage,processed,checkpoint,path}=event;if(Number.isInteger(processed))currentWork.processed=Math.min(currentWork.total,Math.max(currentWork.processed,processed));if(Number.isInteger(checkpoint))currentWork.checkpoint=Math.min(currentWork.total,Math.max(currentWork.checkpoint,checkpoint));paintWork(stage+(path?' · '+path:''));logActivity(`${event.repo} · ${stage}${path?' · '+path:''} · ${currentWork.processed}/${currentWork.total} processed · ${currentWork.checkpoint} verified`);}
@@ -52,10 +53,34 @@ async function liveVerification(){
 $('#live-start').onclick=()=>liveVerification().catch(e=>status('Live verification failed',e.message));
 
 function matchingComics(){const q=$('#search').value.trim().toLowerCase();return q?comics.filter(c=>(c.title+' '+c.slug).toLowerCase().includes(q)):[];}
-function buttons(){$('#verify-matches').disabled=busy||!owner||!matchingComics().length;$('#live-open').disabled=busy||!owner||!comics.length;save.disabled=busy||!owner||!dirty.size;verify.disabled=busy||!owner||!comics.length;audit.disabled=busy||!owner||!comics.length;$('#resume-audit').disabled=busy||!owner||!comics.length;cancel.disabled=!busy;}
+function needsCheck(slug){return !desired.get(slug)||(states.get(slug)?.status==='mixed'&&!dirty.has(slug));}
+function checkAllComics(){
+ if(busy||!owner)return;
+ for(const c of comics){
+  if(!needsCheck(c.slug))continue;
+  desired.set(c.slug,true);dirty.add(c.slug);
+  const view=visibleSelections.get(c.slug);
+  if(view){view.box.checked=true;view.box.indeterminate=false;view.label.classList.add('selected');view.meta.textContent=`${c.chapters} chapters · ${stateText(c.slug)}`;}
+ }
+ buttons();
+}
+function buttons(){$('#check-all').disabled=busy||!owner||!comics.some(c=>needsCheck(c.slug));$('#verify-matches').disabled=busy||!owner||!matchingComics().length;$('#live-open').disabled=busy||!owner||!comics.length;save.disabled=busy||!owner||!dirty.size;verify.disabled=busy||!owner||!comics.length;audit.disabled=busy||!owner||!comics.length;$('#resume-audit').disabled=busy||!owner||!comics.length;cancel.disabled=!busy;}
 function stateText(slug){const s=states.get(slug);return dirty.has(slug)?'Unsaved · '+(desired.get(slug)?'encode':'restore'):!s?(desired.get(slug)?'Encoded at upload · not reverified':'Not yet verified'):s.status==='pending'?'Interrupted · '+(s.desired?'encode':'restore'):s.status==='mixed'?'Mixed storage · verify/choose':s.desired?'Encoded · last verified':'Original · last verified';}
-function render(){const q=$('#search').value.trim().toLowerCase();grid.replaceChildren();for(const c of comics.filter(c=>(c.title+' '+c.slug).toLowerCase().includes(q))){const label=document.createElement('label');label.className='comic'+(desired.get(c.slug)?' selected':'');const cover=document.createElement('img');cover.alt='';cover.loading='lazy';cover.decoding='async';cover.hidden=true;const rev=artwork.get(c.slug);if(rev){cover.hidden=false;cover.onload=()=>{cover.hidden=false;label.classList.add('has-art');};cover.onerror=()=>{cover.hidden=true;label.classList.remove('has-art');};cover.src='/api/comic-artwork/'+encodeURIComponent(c.slug)+'?v='+encodeURIComponent(rev);}const shade=document.createElement('span');shade.className='shade';shade.setAttribute('aria-hidden','true');const box=document.createElement('input');box.type='checkbox';box.className='selection';box.setAttribute('aria-label','Encode '+c.title);box.checked=!!desired.get(c.slug);box.indeterminate=states.get(c.slug)?.status==='mixed'&&!dirty.has(c.slug);box.disabled=busy;const info=document.createElement('div');info.className='cover-label';const title=document.createElement('b');title.textContent=c.title;const meta=document.createElement('small');meta.textContent=`${c.chapters} chapters · ${stateText(c.slug)}`;info.append(title,meta);label.append(cover,shade,box,info);box.onchange=()=>{desired.set(c.slug,box.checked);dirty.add(c.slug);label.classList.toggle('selected',box.checked);meta.textContent=`${c.chapters} chapters · ${stateText(c.slug)}`;buttons();};grid.append(label);}buttons();}
-async function init(){const [native,manual,configuration,stored]=await Promise.all([site('/library.json'),site('/api/manual-library'),site('/api/encrypt/config'),site('/api/encrypt/state')]);owner=configuration.owner;loadChanges();const merged=new Map((native.comics||[]).map(c=>[c.slug,c]));for(const c of manual.comics||[])if(!merged.has(c.slug))merged.set(c.slug,c);comics=[...merged.values()];for(const c of comics)if(c.storage_default===true)desired.set(c.slug,true);for(const s of stored.states||[]){states.set(s.slug,s);desired.set(s.slug,!!s.desired);if(s.status==='pending')dirty.add(s.slug);}render();status(`${comics.length} comics loaded.`,dirty.size?'Interrupted jobs can resume by pressing Save.':'');site('/api/comic-artwork').then(x=>{artwork=new Map((x.covers||[]).map(c=>[c.slug,c.revision]));render();}).catch(()=>{});}
+function render(){const q=$('#search').value.trim().toLowerCase();grid.replaceChildren();visibleSelections.clear();for(const c of comics.filter(c=>(c.title+' '+c.slug).toLowerCase().includes(q))){const label=document.createElement('label');label.className='comic'+(desired.get(c.slug)?' selected':'');const cover=document.createElement('img');cover.alt='';cover.loading='lazy';cover.decoding='async';cover.hidden=true;const rev=artwork.get(c.slug);if(rev){cover.hidden=false;cover.onload=()=>{cover.hidden=false;label.classList.add('has-art');};cover.onerror=()=>{cover.hidden=true;label.classList.remove('has-art');};cover.src='/api/comic-artwork/'+encodeURIComponent(c.slug)+'?v='+encodeURIComponent(rev);}const shade=document.createElement('span');shade.className='shade';shade.setAttribute('aria-hidden','true');const box=document.createElement('input');box.type='checkbox';box.className='selection';box.setAttribute('aria-label','Encode '+c.title);box.checked=!!desired.get(c.slug);box.indeterminate=states.get(c.slug)?.status==='mixed'&&!dirty.has(c.slug);box.disabled=busy;const info=document.createElement('div');info.className='cover-label';const title=document.createElement('b');title.textContent=c.title;const meta=document.createElement('small');meta.textContent=`${c.chapters} chapters · ${stateText(c.slug)}`;info.append(title,meta);label.append(cover,shade,box,info);box.onchange=()=>{desired.set(c.slug,box.checked);dirty.add(c.slug);label.classList.toggle('selected',box.checked);meta.textContent=`${c.chapters} chapters · ${stateText(c.slug)}`;buttons();};visibleSelections.set(c.slug,{box,label,meta});grid.append(label);}buttons();}
+// Catalog reads are deliberately single-attempt. Migration retries remain
+// unchanged; a provider cooldown must be displayed, not hide the UI.
+async function startupRead(url){
+ const controller=new AbortController();let timer;
+ const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(Error('Catalog request timed out: '+url));},15000);});
+ try{return await Promise.race([deadline,(async()=>{
+  logActivity('GET '+url+' started');
+  const response=await quotaFetch(url,{credentials:'same-origin',cache:'no-store',signal:controller.signal});
+  logActivity('GET '+url+' → HTTP '+response.status);
+  if(!response.ok){const retry=response.headers.get('Retry-After');throw Error(url+' HTTP '+response.status+(retry?' · retry after '+retry+' seconds':'')+'. Existing selections and progress are retained.');}
+  return await response.json();
+ })()]);}finally{clearTimeout(timer);}
+}
+async function init(){const [native,manual,configuration,stored]=await Promise.all([startupRead('/library.json'),startupRead('/api/manual-library'),startupRead('/api/encrypt/config'),startupRead('/api/encrypt/state')]);owner=configuration.owner;loadChanges();const merged=new Map((native.comics||[]).map(c=>[c.slug,c]));for(const c of manual.comics||[])if(!merged.has(c.slug))merged.set(c.slug,c);comics=[...merged.values()];for(const c of comics)if(c.storage_default===true)desired.set(c.slug,true);for(const s of stored.states||[]){states.set(s.slug,s);desired.set(s.slug,!!s.desired);if(s.status==='pending')dirty.add(s.slug);}render();status(`${comics.length} comics loaded.`,dirty.size?'Interrupted jobs can resume by pressing Save.':'');startupRead('/api/comic-artwork').then(x=>{artwork=new Map((x.covers||[]).map(c=>[c.slug,c.revision]));render();}).catch(()=>{});}
 async function verifyImportCatalog(c){
  if(!/^import-[a-f0-9]{32}$/.test(c.slug))return;
  const url='/api/manual-comics/'+c.slug+'/catalog-check';
@@ -79,12 +104,12 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
  const auditFetch=async(url,options)=>{
   if(mode==='audit'){const turn=readGate.then(async()=>{if(shouldStop())throw Error('Stopped');const delay=nextRead-Date.now();if(delay>0)await new Promise(r=>setTimeout(r,delay));if(shouldStop())throw Error('Stopped');nextRead=Date.now()+200;});readGate=turn.catch(()=>{});await turn;}
   const u=new URL(url,location.href),label=u.hostname==='api.github.com'?u.pathname.replace(/^\/repos\/[^/]+\//,''):u.pathname;const method=options?.method||'GET';const started=Date.now();logActivity(`${method} ${label} started`);
-  try{const r=await quotaFetch(url,options);const source=r.headers.get('X-OR-Cooldown-Source'),after=r.headers.get('Retry-After'),remain=r.headers.get('X-RateLimit-Remaining');logActivity(`${method} ${label} → HTTP ${r.status} (${((Date.now()-started)/1000).toFixed(1)}s)${source?' · '+source:''}${after?' · retry-after '+after:''}${remain!==null?' · quota remaining '+remain:''}`);return r;}catch(e){logActivity(`${method} ${label} failed after ${((Date.now()-started)/1000).toFixed(1)}s: ${e.name}: ${e.message}`);throw e;}
+  try{const r=await quotaFetch(url,options);const source=r.headers.get('X-OR-Cooldown-Source'),after=r.headers.get('Retry-After'),remain=r.headers.get('X-RateLimit-Remaining');logActivity(`${method} ${label} → HTTP ${r.status} (${((Date.now()-started)/1000).toFixed(1)}s)${source?' · '+source:''}${after?' · retry-after '+after:''}${remain!==null?' · quota remaining '+remain:''}`);return r;}catch(e){if(e.name==='ProviderCooldownStop'){stopped=true;auditAuthFailed=true;}logActivity(`${method} ${label} failed after ${((Date.now()-started)/1000).toFixed(1)}s: ${e.name}: ${e.message}`);throw e;}
  };
  const acquire=async repo=>{phaseReport(repo,'Requesting repository-scoped GitHub App authorization');const response=await retryAuthorization(()=>limited(()=>{if(shouldStop())throw Error('Stopped');return auditFetch('/api/encrypt/token',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:auditScopes.get(repo)||activeSlug,repo,write:mode==='save'})});},s=>phaseReport(repo,s),{stage:'Authorizing existing GitHub App',retryServer:false,stopped:shouldStop,maxCooldowns:mode==='audit'?6:Infinity,pause:async ms=>{if(shouldStop())throw Error('Stopped');await new Promise(r=>setTimeout(r,ms));}}),{pause:ms=>new Promise(r=>setTimeout(r,ms)),report:s=>phaseReport(repo,s),stopped:shouldStop,attempts:mode==='audit'?3:6});if(!response.ok){const e=Error((await response.json().catch(()=>({}))).error||'GitHub App authorization HTTP '+response.status);e.status=response.status;e.authFailure=true;throw e;}phaseReport(repo,'GitHub App authorization succeeded');return response.json();};
  const git=new GitArchive(owner,acquire,{report:(s,repo)=>phaseReport(repo,s),stopped:shouldStop,fetcher:auditFetch,maxReadCooldowns:mode==='audit'?6:Infinity});
  try{
-  const jobs=[];for(const c of selected){if(stopped)break;try{status('Preparing '+c.title,`${jobs.length+failures.length} / ${selected.length} comics mapped`);if(mode==='verify'||mode==='save')await verifyImportCatalog(c);const files=await plan(c,mode==='save');if(!files.length)throw Error('No indexed source files');const fingerprint=mode==='audit'?'':await digest(te.encode(JSON.stringify(files)));jobs.push({c,files,fingerprint});total+=files.length;}catch(e){failures.push(c.title+': '+e.message);}}
+  const jobs=[];for(const c of selected){if(stopped)break;if(mode==='save'){jobs.push({c});continue;}try{status('Preparing '+c.title,`${jobs.length+failures.length} / ${selected.length} comics mapped`);if(mode==='verify'||mode==='save')await verifyImportCatalog(c);const files=await plan(c,mode==='save');if(!files.length)throw Error('No indexed source files');const fingerprint=mode==='audit'?'':await digest(te.encode(JSON.stringify(files)));jobs.push({c,files,fingerprint});total+=files.length;}catch(e){failures.push(c.title+': '+e.message);}}
   if(mode==='audit'){
    const repositories=new Map();for(const {c,files} of jobs)for(const f of files){let r=repositories.get(f.repo);if(!r){r={slug:c.slug,paths:new Set()};repositories.set(f.repo,r);}r.paths.add(f.path);}
    for(const [repo,r] of repositories)auditScopes.set(repo,r.slug);
@@ -116,7 +141,7 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
      stopped:shouldStop,
      onStart:([repo],round)=>{active.set(repo,{phase:round?'Retrying repository metadata':'Authorizing GitHub App',started:Date.now()});phase(repo,round?'Retry wave '+(round+1):'Starting repository check');},
      onDeferred:([repo],error,round)=>{active.delete(repo);logActivity(`${repo}: deferred (${error.message}); retry wave ${round+1}`);status('Repository check deferred',`${repo}: ${error.message} · retry wave ${round} pending`);tick();},
-     onSettled:([repo],entry)=>{active.delete(repo);logActivity(`${repo}: ${entry.error?'failed: '+entry.error.message:entry.result.cached?'cached history verified':'history scan completed'}`);seen.add(repo);if(entry.error?.status===401)auditAuthFailed=true;scanned++;progress.value=scanned;paintOverall();tick();},
+     onSettled:([repo],entry)=>{active.delete(repo);logActivity(`${repo}: ${entry.error?'failed: '+entry.error.message:entry.result.cached?'cached history verified':'history scan completed'}`);seen.add(repo);if(entry.error?.status===401||entry.error?.name==='ProviderCooldownStop')auditAuthFailed=true;scanned++;progress.value=scanned;paintOverall();tick();},
      report:text=>{logActivity(text,'wave');status(`Checking repositories · ${scanned} / ${total}`,text);}
     });
     fatal=auditAuthFailed;
@@ -131,33 +156,46 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
   progress.max=Math.max(1,total);progress.value=0;paintOverall();
   for(const {c,files:initialFiles,fingerprint:initialFingerprint} of jobs){if(stopped)break;activeSlug=c.slug;const target=!!desired.get(c.slug);let encrypted=0,verified=0,files=initialFiles,fingerprint=initialFingerprint;try{
     if(mode==='save'){
+      status('Preparing '+c.title,'Mapping this comic only; later comics will be mapped when reached');
+      await verifyImportCatalog(c);files=await plan(c,true);if(!files.length)throw Error('No indexed source files');fingerprint=await digest(te.encode(JSON.stringify(files)));total+=files.length;progress.max=Math.max(1,total);paintOverall();
       await record(c,target,'pending',fingerprint);
       const groups=new Map();for(const row of files){if(!groups.has(row.repo))groups.set(row.repo,[]);groups.get(row.repo).push(row);}
-      const checkpoints=metadataCache(owner+':browser-save-v1'),objects=metadataCache(owner);
+      const checkpoints=metadataCache(owner+':browser-save-v1'),objects=metadataCache(owner),receipts=metadataCache(owner+':browser-file-receipts-v1'),historySummaries=metadataCache(owner+':save-history-summary-v1');
       for(const [repo,rows] of groups){
        if(stopped)throw Error('Stopped');beginWork(repo,rows.length);
        status(`Preparing ${c.title}`,repo+' · checking repository capacity');
-       const before=await auditRepository(git,repo,new Set(rows.map(r=>r.path)),{history:true,objects,report:t=>{logActivity(repo+': '+t,repo);paintWork(t);}});
+       let treeIndex=null;
+       const before=await auditRepository(git,repo,new Set(rows.map(r=>r.path)),{history:true,objects,cache:historySummaries,onTree:t=>{treeIndex=t;},report:t=>{logActivity(repo+': '+t,repo);paintWork(t);}});
        const hardIssues=before.issues.filter(x=>!historyAdvisory(x));
        if(hardIssues.length)throw Error(repo+': capacity check blocked changes: '+hardIssues.join('; '));
        if(before.reachableBlobBytes+before.liveBytes>=AUDIT_LIMITS.repoBytes)throw Error(repo+': insufficient measured history headroom for a normal commit');
        const key=c.slug+':'+repo,hash=await digest(te.encode(JSON.stringify([target,rows])));let actual=await repositorySnapshot(git,repo);
        if(actual.head!==before.head||actual.tree!==before.tree)throw Error('Repository changed during capacity check; retry');
        const prior=await checkpoints.get(key);let offset=0;
-       if(prior?.fingerprint===hash&&prior.head===actual.head&&prior.tree===actual.tree&&Number.isInteger(prior.done)&&prior.done>=0&&prior.done<=rows.length){offset=prior.done;complete+=offset;progress.value=complete;paintOverall();browserProgress({repo,stage:'Verified checkpoint resumed',processed:offset,checkpoint:offset});}
+       if(!treeIndex)treeIndex=await indexedTree(git,repo,actual.tree);
+       if(prior?.fingerprint===hash&&prior.head===actual.head&&prior.tree===actual.tree&&Number.isInteger(prior.done)&&prior.done>=0&&prior.done<=rows.length){offset=prior.done;await migrateBatchCheckpoint(git,repo,rows,target,prior,hash,treeIndex,receipts);}
+       else if(prior?.fingerprint===hash)offset=await migrateBatchCheckpoint(git,repo,rows,target,prior,hash,treeIndex,receipts);
+       if(offset){complete+=offset;progress.value=complete;paintOverall();browserProgress({repo,stage:'Verified checkpoint resumed',processed:offset,checkpoint:offset});}
+
+       // A changed plan can retain non-contiguous per-file receipts. Skip
+       // verified runs without even entering the batch transport.
+       const remembered=receipts.getMany?await receipts.getMany(rows.slice(offset).map(receiptKey)):new Map();
        const startSnapshot=actual;
        addChange({repo,operation:'browser save',state:'started',reason:'Verified archive update through GitHub App; existing history preserved',before:snapshotEvidence(actual)});
        while(offset<rows.length){
         if(stopped)throw Error('Stopped');
+        const first=offset;
+        if(treeIndex?.sha===actual.tree){while(offset<rows.length){const row=rows[offset],entry=treeIndex.entries.get(row.path);if(entry?.type!=='blob'||!['100644','100755'].includes(entry.mode)||!receiptMatches(remembered.get(receiptKey(row)),row,target,entry))break;offset++;}}
+        if(offset>first){complete+=offset-first;progress.value=complete;paintOverall();await checkpoints.set(key,{fingerprint:hash,head:actual.head,tree:actual.tree,done:offset});browserProgress({repo,stage:'Verified files reused without downloads',processed:offset,checkpoint:offset});if(offset===rows.length)break;}
         const base=offset,batch=rows.slice(base,base+32);
-        const receipt=await git.processBatch(batch,target,{expected:actual,onProgress:e=>browserProgress({...e,repo,processed:base+(e.processed||0),checkpoint:base+(e.checkpoint||0)})});
-        actual=receipt.snapshot;offset+=batch.length;
+        const receipt=await git.processBatch(batch,target,{expected:actual,receipts,treeIndex,onProgress:e=>browserProgress({...e,repo,processed:base+(e.processed||0),checkpoint:base+(e.checkpoint||0)})});
+        actual=receipt.snapshot;treeIndex=receipt.treeIndex||null;offset+=batch.length;
         await checkpoints.set(key,{fingerprint:hash,head:actual.head,tree:actual.tree,done:offset});
         browserProgress({repo,stage:'Remote batch verified',processed:offset,checkpoint:offset});
         addChange({repo,operation:'browser save batch',state:'remote verified',reason:`${offset}/${rows.length} files checked`,before:snapshotEvidence(receipt.before),after:snapshotEvidence(actual)});
         complete+=batch.length;progress.value=complete;paintOverall();
        }
-       paintWork('Post-save capacity audit');const measured=await auditRepository(git,repo,new Set(rows.map(r=>r.path)),{history:true,objects,report:t=>{logActivity(repo+': '+t,repo);paintWork(t);}});
+       paintWork('Post-save capacity audit');const measured=await auditRepository(git,repo,new Set(rows.map(r=>r.path)),{history:true,objects,cache:historySummaries,report:t=>{logActivity(repo+': '+t,repo);paintWork(t);}});
        if(measured.head!==actual.head||measured.tree!==actual.tree)throw Error('Repository changed during post-save audit');
        const unresolved=measured.issues.filter(x=>!historyAdvisory(x));
        addChange({repo,operation:'post-save audit',state:measured.issues.length?'findings remain':'capacity check passed',reason:measured.issues.join('; ')||'Measured repository limits passed',before:snapshotEvidence(startSnapshot),after:snapshotEvidence(measured)});
@@ -168,14 +206,25 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
     }else{for(const row of files){if(stopped)throw Error('Stopped');status(`Verifying ${c.title}`,`${verified+1} / ${files.length} · ${row.repo}/${row.path}`);logActivity(`Reading and hashing ${row.repo}/${row.path}`);if(await git.process(row,null))encrypted++;verified++;complete++;progress.value=complete;paintOverall();}}
     if(mode==='save'){const latest=await plan(c,true);if(await digest(te.encode(JSON.stringify(latest)))!==fingerprint)throw Error('Comic catalog changed during migration; save again to reconcile new files');await record(c,target,'verified',fingerprint);dirty.delete(c.slug);}
     else {const all=encrypted===files.length,none=encrypted===0;await record(c,all,all||none?'verified':'mixed',fingerprint);desired.set(c.slug,all);dirty.delete(c.slug);}
-   }catch(e){failures.push(c.title+': '+e.message);logActivity(c.title+': '+e.message);if(mode==='save'){dirty.add(c.slug);paintWork('Paused or failed — '+e.message);}if(e.status===401||e.authFailure)break;}
+   }catch(e){failures.push(c.title+': '+e.message);logActivity(c.title+': '+e.message);if(mode==='save'){dirty.add(c.slug);paintWork('Paused or failed — '+e.message);}if(e.name==='ProviderCooldownStop'){stopped=true;break;}if(e.status===401||e.authFailure)break;}
    render();
   }
  }finally{logActivity(`${mode} finished · ${complete} completed · ${failures.length} errors${stopped?' · stopped':''}`);if(auditHeartbeat!==null)clearInterval(auditHeartbeat);busy=false;git.clearCredentials();render();const heading=stopped?'Stopped; verified commits retained.':failures.length?'Completed with errors.':warnings.length?'Save verified; history advisories remain.':'All selected work verified.';if(mode!=='audit')status(heading,`${complete} / ${total} source files verified.${failures.length?' '+failures.join(' | '):''}${warnings.length?' History advisories: '+warnings.join(' | '):''}`);else if($('#audit-results').hidden)status('Repository audit did not finish.',failures.join(' | '));}
 }
 async function start(mode){if(navigator.locks){await navigator.locks.request('open-reader-encrypt-migration',{ifAvailable:true},async lock=>{if(!lock){status('A migration is already running in another tab.');return;}await run(mode);});}else await run(mode);}
-$('#search').oninput=render;save.onclick=()=>start('save').catch(e=>status(e.message));verify.onclick=()=>start('verify').catch(e=>status(e.message));$('#verify-matches').onclick=()=>start('verify-matches').catch(e=>status(e.message));audit.onclick=()=>start('audit').catch(e=>status(e.message));$('#resume-audit').onclick=()=>start('resume').catch(e=>status(e.message));cancel.onclick=()=>{stopped=true;cancel.disabled=true;status('Stopping after current request…');};window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
-const load=()=>init().catch(e=>status('Library unavailable: '+e.message));if(window.ORNavigation?.run)window.ORNavigation.run(load,'Encrypt catalog');else load();
+$('#search').oninput=render;$('#check-all').onclick=checkAllComics;save.onclick=()=>start('save').catch(e=>status(e.message));verify.onclick=()=>start('verify').catch(e=>status(e.message));$('#verify-matches').onclick=()=>start('verify-matches').catch(e=>status(e.message));audit.onclick=()=>start('audit').catch(e=>status(e.message));$('#resume-audit').onclick=()=>start('resume').catch(e=>status(e.message));cancel.onclick=()=>{stopped=true;cancel.disabled=true;status('Stopping after current request…');};window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
+let loadingCatalog=false;
+async function load(){
+ if(loadingCatalog||busy)return;loadingCatalog=true;
+ const retry=$('#retry-load');if(retry)retry.hidden=true;
+ status('Loading library…','Reading catalog and saved selections only.');
+ try{await init();}catch(e){status('Library unavailable',e.message||String(e));logActivity('Catalog startup failed: '+(e.message||e));if(retry)retry.hidden=false;}
+ finally{loadingCatalog=false;}
+}
+// No blocking navigation overlay for this route's API startup; expose status
+// and the retry button even when a provider asks for a long cooldown.
+const retryLoad=$('#retry-load');if(retryLoad)retryLoad.onclick=()=>load();
+window.dispatchEvent(new Event('or-encrypt-module-ready'));void load();
 
 function showAudit(results,failures,total,stopped){
  const el=$('#audit-results'),body=$('#audit-body'),flagged=results.filter(r=>r.issues.length),prior=results.filter(r=>r.previouslyClean).length,fresh=results.length-prior;body.replaceChildren();
@@ -187,4 +236,3 @@ function showAudit(results,failures,total,stopped){
  $('#audit-export').onclick=()=>{const blob=new Blob([JSON.stringify({generatedAt:new Date().toISOString(),scope:'All catalog-referenced private comic repositories; all listed branches and tags; reachable unique blob metadata',results,failures,stopped,previouslyClean:prior,newlyChecked:fresh,expectedRepositories:total},null,2)],{type:'application/json'}),url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='open-reader-repository-audit.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
  status(stopped?'Audit stopped.':failures.length||results.length!==total?'Audit incomplete.':flagged.length?'Repository capacity issues found.':prior?'Resume finished; previously clean repositories not rechecked.':'No measured repository capacity issues.',`${fresh} newly checked / ${total} · ${prior} previously clean, not rechecked. Counting uses metadata only. History counts unique reachable blobs. ${failures.join(' | ')}`);
 }
-

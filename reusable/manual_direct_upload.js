@@ -29,43 +29,138 @@ export function waitSeconds(r,n,now=Date.now()){
  // An explicit provider/reset or local-budget deadline is not a new failure.
  return Math.max(1,Math.ceil(waits.length?Math.max(...waits):Math.min(3600,60*2**Math.min(n,6))));
 }
-/* OPEN_READER_SHARED_UPLOAD_QUOTA_V1: origin-wide budget, persisted in IDB. */
+/* OPEN_READER_SHARED_UPLOAD_QUOTA_V1: upgrade the existing origin-wide IDB record. */
+// Local budgets leave room for other clients; these are not claims about account usage.
+export const FREE_QUOTA=Object.freeze({writesMinute:60,writesHour:450,pointsMinute:600,requestsHour:4500,workerDay:90000,writeGapMs:1100,readGapMs:200,providerAttempts:6});
+// Reopen a saturated rolling window only when it can support a useful burst.
+// These are minimum available capacities, not new or increased quotas.
+export const QUOTA_RECOVERY=Object.freeze({requestsHour:128,pointsMinute:80,writesHour:32,writesMinute:12});
 let quotaDB, fallbackQuota={writes:[],until:0};
 function quotaUpdate(fn){
  if(typeof indexedDB==='undefined')return Promise.resolve(fn(fallbackQuota));
- quotaDB??=new Promise((resolve,reject)=>{const r=indexedDB.open('open-reader-provider-quota-v1',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
+ quotaDB??=new Promise((resolve,reject)=>{const r=indexedDB.open('open-reader-provider-quota-v1',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.onblocked=()=>reject(Error('Shared quota database blocked'));});
  return quotaDB.then(db=>new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'),s=tx.objectStore('state'),get=s.get('github');let result;get.onsuccess=()=>{try{const state=get.result||{writes:[],until:0};result=fn(state);s.put(state,'github');}catch(e){tx.abort();reject(e);}};tx.oncomplete=()=>resolve(result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Quota transaction aborted'));}));
 }
 function quotaRoute(url,method,body){
  const u=new URL(url,globalThis.location?.href||'https://open-reader.invalid/'),p=u.pathname;
- if(u.hostname==='api.github.com')return {cost:['GET','HEAD','OPTIONS'].includes(method)?0:1,provider:'github'};
+ if(u.origin==='https://api.github.com')return {cost:['GET','HEAD','OPTIONS'].includes(method)?0:1,provider:'github'};
+ if(globalThis.location?.origin && u.origin!==globalThis.location.origin)return null;
+ // Exact Worker-only endpoints: these handlers access static assets or D1,
+ // not GitHub. Preserve the Worker daily budget and D1/provider deadlines.
+ // Do not classify /overrides, /token or catalog scan/repair as local: those
+ // really do contact GitHub. Unknown routes retain conservative accounting.
+ if(method==='GET'&&['/api/manual-library','/api/encrypt/config','/api/encrypt/state','/api/comic-artwork'].includes(p))return {cost:0,provider:'worker',d1:p!=='/api/encrypt/config',localCatalog:true};
+ if(method==='GET'&&/^\/api\/encrypt\/manifest\/[a-z0-9-]+$/.test(p))return {cost:0,provider:'worker',d1:false,localCatalog:true};
+ if(method==='GET'&&/^\/api\/encrypt\/manual-plan\/import-[a-f0-9]{32}$/.test(p))return {cost:0,provider:'worker',d1:true,localCatalog:true};
+ if(method==='POST'&&p==='/api/encrypt/state')return {cost:0,provider:'worker',d1:true,localCatalog:true};
+ if(method==='POST'&&/^\/api\/manual-comics\/import-[a-f0-9]{32}\/catalog-check$/.test(p)){
+  let operation;try{operation=JSON.parse(body).mode;}catch{};
+  if(operation==='list')return {cost:0,provider:'worker',d1:true,localCatalog:true};
+ }
+ // Artwork is D1-backed for every supported operation, including mutations.
+ if(/^\/api\/comic-artwork(?:\/|$)/.test(p))return {cost:0,provider:'worker',d1:true,localCatalog:true};
  if(!/^\/api\/(?:tan(?:\/|$)|tierlists(?:\/|$)|course-archives(?:\/|$)|tribute(?:\/|$)|manual-comics(?:\/|$)|comic-artwork(?:\/|$)|fable\/characters(?:\/|$)|arcade(?:\/|$)|encrypt(?:\/|$)|journey(?:\/|$))/.test(p))return null;
- if(/^\/api\/comic-artwork(?:\/|$)/.test(p))return {cost:0,provider:'worker',d1:true,artwork:true};
  const d1=/^\/api\/(?:manual-comics|arcade|fable|encrypt|journey)(?:\/|$)/.test(p);if(['GET','HEAD','OPTIONS'].includes(method))return {cost:0,provider:'worker',d1};
  // Reserve conservative costs for server-side metadata commits and provisioning.
  const cost=/\/token(?:\/|$)/.test(p)?(/\/tan\/|\/manual-comics\//.test(p)?7:1):p.startsWith('/api/tribute')?18:p.startsWith('/api/tierlists/')?Math.min(21,2+Math.ceil((typeof body==='string'?body.length:0)/(512*1024))):p.startsWith('/api/tan/')?4:p.startsWith('/api/course-archives')?2:d1?0:4;
  return {cost,provider:'worker',d1};
 }
-function quotaDelay(state,cost,now,route={provider:'github'}){
- state.writes=state.writes.filter(t=>t>now-3600000);const until=Math.max(route.artwork?0:state.until||0,route.provider==='worker'?state.workerUntil||0:0,route.d1?state.d1Until||0:0);if(until>now)return Math.ceil((until-now)/1000);
- if(!cost)return 0;
- const recent=state.writes.filter(t=>t>now-60000),hour=state.writes.length;
- if(hour+cost>450)return Math.max(1,Math.ceil((state.writes[hour+cost-451]+3600000-now)/1000));
- if(recent.length+cost>60)return Math.max(1,Math.ceil((recent[recent.length+cost-61]+60000-now)/1000));
- for(let i=0;i<cost;i++)state.writes.push(now);return 0;
+// Each admission is reserved atomically BEFORE the network call. Old write
+// reservations survive the upgrade. Worker-side GitHub costs are estimates.
+export function quotaDelay(state,cost,now,route={provider:'github'},detail=false){
+ const b=FREE_QUOTA,minute=60000,hour=3600000,day=Math.floor(now/86400000);
+ state.writes=(state.writes||[]).filter(t=>t>now-hour).sort((a,b)=>a-b);
+ state.requests=(state.requests||state.writes.slice()).filter(t=>t>now-hour).sort((a,b)=>a-b);
+ state.points=(state.points||state.writes.map(t=>[t,5])).filter(x=>x[0]>now-minute).sort((a,b)=>a[0]-b[0]);
+ if(state.workerDay!==day){state.workerDay=day;state.workerRequests=0;}
+ const github=route.provider==='github',worker=route.provider==='worker';
+ // These four exact GET endpoints read only Worker configuration or D1.
+ // A GitHub cooldown must not prevent opening the Encrypt route. Still
+ // reserve a Worker request and honor Worker/D1 cooldowns and daily limits.
+ if(route.localCatalog){
+  let deadline=Math.max(state.workerUntil||0,route.d1?state.d1Until||0:0);
+  if((state.workerRequests||0)>=b.workerDay)deadline=Math.max(deadline,(day+1)*86400000+5000);
+  if(deadline>now)return detail?{wait:Math.ceil((deadline-now)/1000),pace:0}:Math.ceil((deadline-now)/1000);
+  const pace=Math.max(0,(state.lastCatalogStart||0)+b.readGapMs-now);
+  if(pace>0)return detail?{wait:0,pace}:Math.ceil(pace/1000);
+  state.lastCatalogStart=now;state.workerRequests=(state.workerRequests||0)+1;return detail?{wait:0,pace:0}:0;
+ }
+ const count=github?1:Math.max(1,cost),points=github?(cost?5:1):Math.max(1,cost*5);
+ let deadline=Math.max(state.until||0,worker?state.workerUntil||0:0,route.d1?state.d1Until||0:0);
+ if(worker&&(state.workerRequests||0)>=b.workerDay)deadline=Math.max(deadline,(day+1)*86400000+5000);
+ const recent=state.writes.filter(t=>t>now-minute);
+ // Persist hysteresis in the existing IDB ledger. A reload or a smaller
+ // request must not bypass an already active recovery threshold.
+ state.recovery??={};
+ const windows=[
+  ['requestsHour',state.requests.map(t=>[t,1]),count,b.requestsHour,hour],
+  ['pointsMinute',state.points,points,b.pointsMinute,minute],
+  ['writesHour',state.writes.map(t=>[t,1]),cost,b.writesHour,hour],
+  ['writesMinute',recent.map(t=>[t,1]),cost,b.writesMinute,minute],
+ ];
+ // When recovering, require headroom in every applicable rolling window,
+ // not only the first exhausted one. Otherwise a nearly full second window
+ // could stop the very next request. Write-only limits remain independent
+ // for read-only requests.
+ const applicable=windows.filter(([,events,additional,limit])=>additional>0||events.reduce((sum,x)=>sum+x[1],0)>limit);
+ const usage=new Map(applicable.map(([key,events])=>[key,events.reduce((sum,x)=>sum+x[1],0)]));
+ if(applicable.some(([key,,additional,limit])=>usage.get(key)+additional>limit||state.recovery[key])){
+  for(const [key,,additional,limit] of applicable){
+   if(additional>limit)throw Error('Single operation exceeds local quota: '+key);
+   state.recovery[key]=true;
+  }
+ }
+ const reasons=[],ready=[];
+ if(deadline>now)reasons.push('saved provider/daily deadline');
+ for(const [key,events,additional,limit,window] of applicable){
+  const used=usage.get(key);
+  if(!state.recovery[key])continue;
+  const available=Math.min(limit,Math.max(additional*2,QUOTA_RECOVERY[key]));
+  let excess=used+available-limit;
+  if(excess<=0){ready.push(key);continue;}
+  for(const [t,n] of events){excess-=n;if(excess<=0){deadline=Math.max(deadline,t+window);break;}}
+  reasons.push(`${key}: waiting for ${available} available`);
+ }
+ if(deadline>now)return detail?{wait:Math.ceil((deadline-now)/1000),pace:0,reason:reasons.join('; ')}:Math.ceil((deadline-now)/1000);
+ let pace=0;if(cost&&Number.isFinite(state.lastWrite))pace=Math.max(pace,state.lastWrite+b.writeGapMs-now);
+ if(Number.isFinite(state.lastStart))pace=Math.max(pace,state.lastStart+b.readGapMs-now);
+ if(pace>0)return detail?{wait:0,pace}:Math.ceil(pace/1000);
+ for(const key of ready)delete state.recovery[key];
+ for(let i=0;i<cost;i++)state.writes.push(now);
+ for(let i=0;i<count;i++)state.requests.push(now);
+ state.points.push([now,points]);state.lastStart=now;if(cost)state.lastWrite=now;if(worker)state.workerRequests=(state.workerRequests||0)+1;return detail?{wait:0,pace:0}:0;
 }
-export async function quotaFetch(url,options={},ms=120000){
- const route=quotaRoute(typeof url==='string'?url:url.url||String(url),(options.method||'GET').toUpperCase(),options.body);
- if(route){const wait=await quotaUpdate(s=>quotaDelay(s,route.cost,Date.now(),route));if(wait)return new Response(JSON.stringify({error:'Shared upload quota cooldown; verified work retained'}),{status:429,headers:{'Retry-After':String(wait),'X-OR-Cooldown-Source':'local shared quota','Content-Type':'application/json'}});}
+let localRequestTail=Promise.resolve(),catalogRequestTail=Promise.resolve();
+function serializeQuota(fn,signal,catalog=false){
+ // Web Locks serializes participating tabs and service workers on this origin.
+ // IDB admissions remain atomic when Web Locks is unavailable.
+ if(globalThis.navigator?.locks?.request)return navigator.locks.request(catalog?'open-reader-local-catalog-v1':'open-reader-provider-request-v1',signal?{signal}:{},fn);
+ const turn=(catalog?catalogRequestTail:localRequestTail).then(fn);if(catalog)catalogRequestTail=turn.catch(()=>{});else localRequestTail=turn.catch(()=>{});return turn;
+}
+function localCooldown(wait,reason='saved provider/daily deadline'){return new Response(JSON.stringify({error:'Shared quota cooldown; verified work retained',reason}),{status:429,headers:{'Retry-After':String(wait),'X-OR-Cooldown-Source':'local shared quota','X-OR-Cooldown-Reason':reason,'Content-Type':'application/json'}});}
+export async function quotaFetch(url,options={},ms=120000,{pause=sleep}={}){
+ const method=(options.method||url?.method||'GET').toUpperCase(),route=quotaRoute(typeof url==='string'?url:url.url||String(url),method,options.body);
+ if(!route)return fetch(url,{...options,signal:options.signal||AbortSignal.timeout(ms)});
+ return serializeQuota(async()=>{
+ for(;;){if(options.signal?.aborted)throw options.signal.reason;
+  const gate=await quotaUpdate(s=>quotaDelay(s,route.cost,Date.now(),route,true));
+  if(gate.wait)return localCooldown(gate.wait,gate.reason);if(!gate.pace)break;await pause(gate.pace);
+ }
+ if(options.signal?.aborted)throw options.signal.reason;
  const r=await fetch(url,{...options,signal:options.signal||AbortSignal.timeout(ms)});
- if(!route)return r;
- // Persist actual exhausted primary quota even if this last request succeeded.
- if(route.provider==='github'&&r.headers.get('X-RateLimit-Remaining')==='0'){const reset=Number(r.headers.get('X-RateLimit-Reset'))*1000;if(Number.isFinite(reset)&&reset>Date.now())await quotaUpdate(s=>{s.until=Math.max(s.until||0,reset+5000);});}
- if(r.status<400)return r;
- const text=await r.clone().text().catch(()=>''),daily=dailyQuota(text),limited=r.status===429||/error(?: code)?[\s:"']*1015\b/i.test(text)||r.status===403&&(r.headers.has('Retry-After')||r.headers.get('X-RateLimit-Remaining')==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(text));
+ const now=Date.now(),remaining=r.headers.get('X-RateLimit-Remaining');
+ // The actual header overrides any local estimate, even on a successful response.
+ if(route.provider==='github'&&remaining!==null&&/^\d+$/.test(remaining)&&Number(remaining)<=25){const reset=Number(r.headers.get('X-RateLimit-Reset'))*1000;await quotaUpdate(s=>{s.until=Math.max(s.until||0,Number.isFinite(reset)&&reset>now?reset+5000:now+60000);});}
+ if(r.status<400){await quotaUpdate(s=>{const k=route.provider==='github'?'until':'workerUntil';if((s[k]||0)<=now&&s.strikes)s.strikes[k]=0;});return r;}
+ const text=await r.clone().text().catch(()=>''),daily=dailyQuota(text),limited=r.status===429||/error(?: code)?[\s:"']*1015\b/i.test(text)||r.status===403&&(r.headers.has('Retry-After')||remaining==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(text));
  if(!limited&&!daily)return r;
- const now=Date.now(),seconds=Math.max(waitSeconds(r,0,now),daily?Math.ceil((86400000-now%86400000)/1000)+5:0);await quotaUpdate(s=>{const key=daily?(route.d1&&/D1|rows read|rows written/i.test(text)?'d1Until':'workerUntil'):route.provider==='github'||/github|secondary rate limit|abuse detection/i.test(text)?'until':'workerUntil';s[key]=Math.max(s[key]||0,now+seconds*1000);});
- const headers=new Headers(r.headers);headers.set('Retry-After',String(seconds));headers.set('X-OR-Cooldown-Source',daily?'provider daily quota':'provider HTTP '+r.status);return new Response(r.body,{status:429,headers});
+ const key=daily?(route.d1&&/D1|rows read|rows written/i.test(text)?'d1Until':'workerUntil'):route.provider==='github'||(!route.localCatalog&&/github|secondary rate limit|abuse detection/i.test(text))?'until':'workerUntil';
+ const result=await quotaUpdate(s=>{s.strikes??={};const n=(s.strikes[key]||0)+1;s.strikes[key]=n;
+  const seconds=Math.max(waitSeconds(r,n-1,now),Math.min(3600,60*2**Math.min(n-1,6)),daily?Math.ceil((86400000-now%86400000)/1000)+5:0);
+  s[key]=Math.max(s[key]||0,now+seconds*1000);return {n,seconds:Math.ceil((s[key]-now)/1000)};});
+ if(!daily&&result.n>=FREE_QUOTA.providerAttempts){await r.body?.cancel().catch(()=>{});const e=Error('Repeated provider throttling: safely stopped; cooldown retained until '+new Date(now+result.seconds*1000).toISOString()+'; resume after cooldown');e.name='ProviderCooldownStop';throw e;}
+ const headers=new Headers(r.headers);headers.set('Retry-After',String(result.seconds));headers.set('X-OR-Cooldown-Source',daily?'provider daily quota':'provider HTTP '+r.status);return new Response(r.body,{status:429,headers});
+ },options.signal,route.localCatalog);
 }
 
 export function timedFetch(url,options={},ms=120000){return quotaFetch(url,options,ms);}
@@ -87,9 +182,10 @@ export async function limited(request,report,{pause=sleep,clock=()=>Date.now(),s
   const daily=dailyQuota(message);
   const throttled=daily||r.status===429||/error(?: code)?[\s:"']*1015\b/i.test(message)||(r.status===403&&(r.headers.get('X-RateLimit-Remaining')==='0'||r.headers.has('Retry-After')||/secondary rate limit|api rate limit exceeded|abuse detection/i.test(message)));
   if(!throttled){if(retryServer&&recoverableProvider(r.status,message)){let detail='HTTP '+r.status;try{const data=JSON.parse(message);if(typeof data.error==='string')detail+=' — '+data.error.slice(0,500);}catch{}await retry(detail);continue;}return r;}
-  if(n>=maxCooldowns)return r;
-  const source=r.headers.get('X-OR-Cooldown-Source')||('provider HTTP '+r.status);const seconds=Math.max(waitSeconds(r,n++,clock()),daily?Math.ceil((86400000-clock()%86400000)/1000)+5:0),until=clock()+seconds*1000;network=0;
-  while(clock()<until){if(stopped())throw Error('Stopped');report(`${stage} · ${source} · cooldown ${Math.ceil((until-clock())/1000)}s · retry ${n} at ${new Date(until).toLocaleTimeString()}`);await pause(Math.min(1000,until-clock()));}
+  const source=r.headers.get('X-OR-Cooldown-Source')||('provider HTTP '+r.status);const local=source==='local shared quota';if(!local&&n>=maxCooldowns)return r;
+  const reason=r.headers.get('X-OR-Cooldown-Reason');
+  const seconds=Math.max(waitSeconds(r,local?0:n++,clock()),daily?Math.ceil((86400000-clock()%86400000)/1000)+5:0),until=clock()+seconds*1000;network=0;
+  while(clock()<until){if(stopped())throw Error('Stopped');report(`${stage} · ${source}${reason?' · '+reason:''} · cooldown ${Math.ceil((until-clock())/1000)}s · retry ${n} at ${new Date(until).toLocaleTimeString()}`);await pause(Math.min(1000,until-clock()));}
   report(`${stage} · cooldown ended; retrying request (${n})`);
  }
 }
@@ -171,5 +267,3 @@ export class DirectUpload{
   this.pending.set(sha,p);this.indexBytes+=indexRecordBytes(p);this.known.set(sha,p);return p;
  }
 }
-
-

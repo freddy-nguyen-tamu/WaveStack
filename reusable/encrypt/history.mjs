@@ -68,7 +68,9 @@ export function metadataCache(owner,storage=globalThis.indexedDB){
  let db;
  const open=()=>db??=new Promise((resolve,reject)=>{const r=storage.open('or-history-objects-v1',1);r.onupgradeneeded=()=>r.result.createObjectStore('repos');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.onblocked=()=>reject(Error('History cache blocked'));});
  const use=async(repo,write,value)=>{if(!storage)return null;try{const d=await open();return await new Promise((resolve,reject)=>{const tx=d.transaction('repos',write?'readwrite':'readonly'),store=tx.objectStore('repos'),r=write?store.put(value,owner+':'+repo):store.get(owner+':'+repo);tx.oncomplete=()=>resolve(write?null:r.result||null);tx.onabort=tx.onerror=()=>reject(tx.error);});}catch{return null;}};
- return {get:repo=>use(repo,false),set:(repo,value)=>use(repo,true,value)};
+ const setMany=async entries=>{if(!storage||!entries.length)return;try{const d=await open();await new Promise((resolve,reject)=>{const tx=d.transaction('repos','readwrite'),store=tx.objectStore('repos');for(const [key,value] of entries)store.put(value,owner+':'+key);tx.oncomplete=resolve;tx.onabort=tx.onerror=()=>reject(tx.error);});}catch{ /* cache unavailable: never infer a pass */ }};
+ const getMany=async keys=>{if(!storage||!keys.length)return new Map();try{const d=await open();return await new Promise((resolve,reject)=>{const tx=d.transaction('repos','readonly'),store=tx.objectStore('repos'),found=new Map();for(const key of keys){const r=store.get(owner+':'+key);r.onsuccess=()=>{if(r.result)found.set(key,r.result);};}tx.oncomplete=()=>resolve(found);tx.onabort=tx.onerror=()=>reject(tx.error);});}catch{return new Map();}};
+ return {get:repo=>use(repo,false),set:(repo,value)=>use(repo,true,value),setMany,getMany};
 }
 // Reuse historical objects only if their complete metadata is available. Walk
 // ancestry from current refs, not from every cached commit: rewritten/deleted
@@ -78,14 +80,17 @@ export async function scanHistory(g,repo,liveTree,refs,{report=()=>{},objects=nu
  const cached=await objects?.get(repo),graph=new Map(Array.isArray(cached?.graph)?cached.graph:[]),treeCache=new Map(Array.isArray(cached?.trees)?cached.trees:[]),tagCache=new Map(Array.isArray(cached?.tags)?cached.tags:[]);
  const stop=()=>{if(g.stopped())throw Error('Stopped');};
  function add(e,into=blobs){if(!oid(e.sha)||!Number.isSafeInteger(e.size)||e.size<0)throw Error('Invalid historical blob metadata');const old=into.get(e.sha);if(old!==undefined&&old!==e.size)throw Error('Inconsistent historical blob size');into.set(e.sha,e.size);}
- const compact=e=>({type:e.type,sha:e.sha,...(e.type==='blob'?{size:e.size}:{})});
+ const compact=e=>{if(!oid(e.sha)||typeof e.type!=='string'||(e.type==='blob'&&(!Number.isSafeInteger(e.size)||e.size<0)))throw Error('Invalid historical object metadata');return {type:e.type,sha:e.sha,...(e.type==='blob'?{size:e.size}:{})};};
+ let persisted=0;
+ const persistPartial=async(force=false)=>{if(!objects||(!force&&requests-persisted<10))return;await objects.set(repo,{graph:[...graph],trees:[...treeCache],tags:[...tagCache]});persisted=requests;};
  // Seed all complete live subtree metadata for a future audit where these
  // trees have become historical. The recursive listing includes path names.
  const liveDirs=new Map([['',liveTree.sha]]),liveChildren=new Map();
  for(const e of liveTree.entries){if(e.type==='blob'){add(e,live);add(e);}else if(e.type==='tree'){if(!oid(e.sha))throw Error('Invalid live subtree');seenTrees.add(e.sha);liveDirs.set(e.path,e.sha);}}
  for(const e of liveTree.entries){const parent=e.path.includes('/')?e.path.slice(0,e.path.lastIndexOf('/')):'';if(liveDirs.has(parent)){if(!liveChildren.has(parent))liveChildren.set(parent,[]);liveChildren.get(parent).push(compact(e));}}
  for(const [path,sha] of liveDirs)treeCache.set(sha,liveChildren.get(path)||[]);
- for(const [ref,sha,type] of refs){let id=sha,t=type;const chain=new Set();while(t==='tag'){stop();if(chain.has(id))throw Error('Tag cycle');chain.add(id);tags.add(id);let obj=tagCache.get(id);if(!obj||!oid(obj.sha)||typeof obj.type!=='string'){const response=await get(g,repo,'/git/tags/'+id);requests++;obj=response.object;if(!oid(obj?.sha))throw Error('Invalid tag target');tagCache.set(id,obj);}else cacheHits++;id=obj.sha;t=obj.type;}if(t==='commit')tips.add(id);else if(t==='tree')roots.add(id);else {nonCommitRefs++;report('Non-commit reference: '+ref);}}
+ try{
+ for(const [ref,sha,type] of refs){let id=sha,t=type;const chain=new Set();while(t==='tag'){stop();if(chain.has(id))throw Error('Tag cycle');chain.add(id);tags.add(id);let obj=tagCache.get(id);if(!obj||!oid(obj.sha)||typeof obj.type!=='string'){const response=await get(g,repo,'/git/tags/'+id);requests++;obj=response.object;if(!oid(obj?.sha))throw Error('Invalid tag target');tagCache.set(id,obj);await persistPartial();}else cacheHits++;id=obj.sha;t=obj.type;}if(t==='commit')tips.add(id);else if(t==='tree')roots.add(id);else {nonCommitRefs++;report('Non-commit reference: '+ref);}}
  const validNode=n=>n&&oid(n.tree)&&Array.isArray(n.parents)&&n.parents.every(oid);
  // A list request can populate 100 commit nodes. On append-only histories,
  // the frontier typically closes after one page; cached ancestor nodes prove
@@ -102,12 +107,13 @@ export async function scanHistory(g,repo,liveTree,refs,{report=()=>{},objects=nu
     // exhaust pagination, as in the original full audit; no early cutoff.
     for(const id of listed)discovered.add(id);if(rows.length<100){missing.clear();done=true;}
    }else{for(const id of missing)pending.push(id);missing.clear();traverse();if(rows.length<100&&missing.size)throw Error('Incomplete commit ancestry');}
+   await persistPartial();
    report(`${commits.size+discovered.size} unique commits · ${blobs.size} unique blobs`);if(page>100000)throw Error('Commit pagination did not terminate');
   }
   if(!page)cacheHits++;for(const id of discovered)commits.add(id);
  }
  const stack=[...roots];while(stack.length){stop();const sha=stack.pop();if(seenTrees.has(sha))continue;
-  let entries=treeCache.get(sha);if(!Array.isArray(entries)){const t=await get(g,repo,'/git/trees/'+sha);requests++;if(t.sha!==sha||t.truncated!==false||!Array.isArray(t.tree))throw Error('Incomplete historical tree');entries=t.tree.map(compact);treeCache.set(sha,entries);}else cacheHits++;
+  let entries=treeCache.get(sha);if(!Array.isArray(entries)){const t=await get(g,repo,'/git/trees/'+sha);requests++;if(t.sha!==sha||t.truncated!==false||!Array.isArray(t.tree))throw Error('Incomplete historical tree');entries=t.tree.map(compact);treeCache.set(sha,entries);await persistPartial();}else cacheHits++;
   seenTrees.add(sha);for(const e of entries){if(e.type==='blob')add(e);else if(e.type==='tree'){if(!oid(e.sha))throw Error('Invalid historical subtree');if(!seenTrees.has(e.sha))stack.push(e.sha);}}
   if(requests%10===0)report(`${commits.size} unique commits · ${blobs.size} unique blobs · ${seenTrees.size} trees`);
  }
@@ -115,5 +121,6 @@ export async function scanHistory(g,repo,liveTree,refs,{report=()=>{},objects=nu
  // Retain only the reachable metadata; this bounds cache growth after history
  // rewrites. Cache failures never suppress a real audit.
  await objects?.set(repo,{graph:[...graph].filter(([id,n])=>commits.has(id)&&validNode(n)),trees:[...treeCache].filter(([id])=>seenTrees.has(id)),tags:[...tagCache].filter(([id])=>tags.has(id))});
+ }catch(error){await persistPartial(true);throw error;}
  const historical=[...blobs].filter(([sha])=>!live.has(sha));return {commits:commits.size,refs:refs.length,trees:seenTrees.size,tags:tags.size,uniqueBlobs:blobs.size,reachableBlobBytes:total(blobs),historicalOnlyBytes:historical.reduce((s,[,n])=>s+n,0),historicalOnlyBlobs:historical.length,largestHistoricalBlob:historical.reduce((m,[,n])=>Math.max(m,n),0),historyRequests:requests,metadataCacheHits:cacheHits};
 }

@@ -31,6 +31,34 @@ export function nativePlan(slug,manifest,overrides=[]){
  }}
  return safePlan(slug,files.concat(overrides));
 }
+const oid=s=>typeof s==='string'&&/^[a-f0-9]{40}$/.test(s);
+export const receiptKey=row=>row.repo+'/'+row.path;
+export const fileReceipt=(row,target,sha,size)=>({version:1,original:row.sha,target,sha,size});
+export function receiptMatches(receipt,row,target,entry){
+ return receipt?.version===1&&receipt.original===row.sha&&receipt.target===target&&oid(receipt.sha)&&entry?.sha===receipt.sha&&Number.isSafeInteger(receipt.size)&&receipt.size>0&&entry.size===receipt.size&&receipt.size<AUDIT_LIMITS.objectBytes;
+}
+export async function indexedTree(git,repo,root){
+ const tree=await auditTree(git,repo,root);
+ if(tree.sha!==root)throw Error('Pinned tree identity mismatch');
+ const entries=new Map();for(const e of tree.entries){if(entries.has(e.path))throw Error('Duplicate tree path');entries.set(e.path,e);}
+ return {sha:root,entries};
+}
+// Migrate the old 32-file checkpoint into object-specific receipts. The old
+// record proved a prefix at its immutable tree, NOT at an arbitrary new head.
+export async function migrateBatchCheckpoint(git,repo,rows,target,prior,hash,current,receipts){
+ if(prior?.fingerprint!==hash||!oid(prior.tree)||!oid(prior.head)||!Number.isSafeInteger(prior.done)||prior.done<1||prior.done>rows.length)return 0;
+ let old=current;
+ if(current.sha!==prior.tree){try{old=await indexedTree(git,repo,prior.tree);}catch(e){if(e.status===404||e.status===410)return 0;throw e;}}
+ const writes=[];let prefix=0;
+ for(const row of rows.slice(0,prior.done)){
+  const e=old.entries.get(row.path);if(e?.type!=='blob'||!['100644','100755'].includes(e.mode)||!oid(e.sha)||!Number.isSafeInteger(e.size)||e.size<1||e.size>=AUDIT_LIMITS.objectBytes)continue;
+  const r=fileReceipt(row,target,e.sha,e.size),now=current.entries.get(row.path);
+  if(now?.type!=='blob'||!['100644','100755'].includes(now.mode)||!receiptMatches(r,row,target,now))continue;
+  writes.push([receiptKey(row),r]);if(rows[prefix]===row)prefix++;
+ }
+ if(receipts.setMany)await receipts.setMany(writes);else for(const [key,value] of writes)await receipts.set(key,value);
+ return prefix;
+}
 export class GitArchive {
  constructor(owner,token,{report=()=>{},stopped=()=>false,fetcher=fetch,pause=sleep,clock=()=>Date.now(),maxReadCooldowns=Infinity}={}){if(!/^[A-Za-z0-9-]{1,39}$/.test(owner)||!token)throw Error('GitHub account/token required');Object.assign(this,{owner,token,report,stopped,fetcher,pause,clock,maxReadCooldowns});this.repos=new Map();this.credentials=new Map();this.lastWrite=0;}
  clearCredentials(){this.credentials.clear();}
@@ -46,11 +74,11 @@ export class GitArchive {
    if(response.status===401&&typeof this.token==='function'&&!renewed){renewed=true;await this.access(repo,true);continue;}
    const detail=await response.clone().text().catch(()=>''),retryAfter=response.headers.get('Retry-After'),remaining=response.headers.get('X-RateLimit-Remaining');
    const limited=response.status===429||response.status===403&&(retryAfter||remaining==='0'||/secondary rate limit|abuse detection|rate limit exceeded/i.test(detail));
-   if(limited){if(method==='GET'&&throttles>=this.maxReadCooldowns){const e=Error('GitHub HTTP 429: repeated cooldown; defer read-only repository check');e.status=429;throw e;}const now=this.clock(),numeric=retryAfter!==null&&/^\d+(?:\.\d+)?$/.test(retryAfter)?Number(retryAfter):NaN,date=Number.isFinite(numeric)?NaN:Date.parse(retryAfter||''),reset=remaining==='0'?Number(response.headers.get('X-RateLimit-Reset'))*1000:0;
+   if(limited){const local=response.headers.get('X-OR-Cooldown-Source')==='local shared quota';if(!local&&method==='GET'&&throttles>=this.maxReadCooldowns){const e=Error('GitHub HTTP 429: repeated cooldown; defer read-only repository check');e.status=429;throw e;}const now=this.clock(),numeric=retryAfter!==null&&/^\d+(?:\.\d+)?$/.test(retryAfter)?Number(retryAfter):NaN,date=Number.isFinite(numeric)?NaN:Date.parse(retryAfter||''),reset=remaining==='0'?Number(response.headers.get('X-RateLimit-Reset'))*1000:0;
     const waits=[numeric,Number.isFinite(date)?(date-now)/1000:NaN,reset>0?(reset-now)/1000+5:NaN].filter(Number.isFinite);
-    const delay=Math.max(1,Math.ceil(waits.length?Math.max(...waits):Math.min(3600,60*2**Math.min(throttles,6))));throttles++;
-    const source=response.headers.get('X-OR-Cooldown-Source')||('GitHub HTTP '+response.status);
-    const until=now+delay*1000;while(this.clock()<until){if(this.stopped())throw Error('Stopped during cooldown; verified commits retained');this.report(`${repo}: ${source} · cooldown ${Math.ceil((until-this.clock())/1000)}s · retry ${throttles}`,repo);await this.pause(Math.min(1000,until-this.clock()));}this.report(`${repo}: cooldown ended; retrying request (${throttles})`,repo);continue;
+    const delay=Math.max(1,Math.ceil(waits.length?Math.max(...waits):Math.min(3600,60*2**Math.min(throttles,6))));if(!local)throttles++;
+    const source=response.headers.get('X-OR-Cooldown-Source')||('GitHub HTTP '+response.status),reason=response.headers.get('X-OR-Cooldown-Reason');
+    const until=now+delay*1000;while(this.clock()<until){if(this.stopped())throw Error('Stopped during cooldown; verified commits retained');this.report(`${repo}: ${source}${reason?' · '+reason:''} · cooldown ${Math.ceil((until-this.clock())/1000)}s · retry ${throttles}`,repo);await this.pause(Math.min(1000,until-this.clock()));}this.report(`${repo}: cooldown ended; retrying request (${throttles})`,repo);continue;
    }
    if(method==='GET'&&retry&&[408,500,502,503,504].includes(response.status)&&attempt++<4){this.report(`${repo}: HTTP ${response.status}; retry ${attempt} in ${2**attempt}s`,repo);await this.pause(1000*2**attempt);continue;}
    const err=Error(`GitHub HTTP ${response.status}: ${detail.slice(0,250)}`);err.status=response.status;throw err;
@@ -60,7 +88,7 @@ export class GitArchive {
  contents(row,branch){return this.url(row.repo,'/contents/'+row.path.split('/').map(encodeURIComponent).join('/')+'?ref='+encodeURIComponent(branch));}
  async meta(row,branch){const meta=await (await this.request(this.contents(row,branch),{accept:'application/vnd.github.object+json'})).json();if(meta.type!=='file'||meta.path!==row.path||!/^[a-f0-9]{40}$/.test(meta.sha||'')||!Number.isSafeInteger(meta.size)||meta.size<1)throw Error('Unexpected GitHub file metadata: '+row.path);return meta;}
  async raw(row,meta){const resp=await this.request(this.url(row.repo,'/git/blobs/'+meta.sha),{accept:'application/vnd.github.raw+json'});let bytes=new Uint8Array(await resp.arrayBuffer());if(bytes.length!==meta.size||await gitSha(bytes)!==meta.sha){let b;try{b=JSON.parse(new TextDecoder().decode(bytes))}catch{}if(b?.encoding==='base64'&&typeof b.content==='string')bytes=Uint8Array.from(atob(b.content.replace(/\s/g,'')),x=>x.charCodeAt(0));if(bytes.length!==meta.size||await gitSha(bytes)!==meta.sha)throw Error('GitHub blob readback mismatch: '+row.path);}return bytes;}
- async processBatch(rows,desired,{expected=null,onProgress=()=>{}}={}){
+ async processBatch(rows,desired,{expected=null,onProgress=()=>{},receipts=null,treeIndex=null}={}){
   if(!rows.length)throw Error('Empty repository batch');
   const repo=rows[0].repo;if(rows.some(r=>r.repo!==repo))throw Error('Mixed repository batch');
   const snap=await repositorySnapshot(this,repo),entries=[],proof=[];
@@ -69,7 +97,15 @@ export class GitArchive {
   const emit=(stage,path='',checkpoint=0)=>onProgress({repo,stage,path,processed,checkpoint});
   const post=async(path,body)=>(await (await this.request(this.url(repo,path),{method:'POST',body,retry:false})).json());
   for(const row of rows){
-   emit('Reading file metadata',row.path);const meta=await this.meta(row,snap.head);
+   if(this.stopped())throw Error('Stopped; verified commits retained');
+   const pinned=treeIndex?.sha===snap.tree?treeIndex.entries.get(row.path):null;
+   if(treeIndex?.sha===snap.tree&&(!pinned||pinned.type!=='blob'||!['100644','100755'].includes(pinned.mode)))throw Error('Indexed file missing or not regular: '+row.path);
+   if(!pinned)emit('Reading file metadata',row.path);
+   const meta=pinned||await this.meta(row,snap.head);
+   const prior=await receipts?.get(receiptKey(row));
+   if(receiptMatches(prior,row,desired,meta)){
+    proof.push({path:row.path,sha:meta.sha,size:meta.size});processed++;emit('Previously verified file reused',row.path);continue;
+   }
    if(meta.size>=AUDIT_LIMITS.objectBytes)throw Error('File exceeds Git object guard: '+row.path);
    emit('Downloading and checking Git hash',row.path);const bytes=await this.raw(row,meta);
    emit('Checking original hash and storage format',row.path);const next=await convertStorage(bytes,row.sha,desired);
@@ -80,23 +116,31 @@ export class GitArchive {
     if(created.sha!==sha)throw Error('Blob creation verification failed');
     entries.push({path:row.path,mode:'100644',type:'blob',sha});
    }
+   // A candidate is safe before publication: it is reusable only when the
+   // current pinned remote tree contains this exact checked Git object.
+   await receipts?.set(receiptKey(row),fileReceipt(row,desired,sha,next.bytes.length));
    proof.push({path:row.path,sha,size:next.bytes.length});processed++;emit(next.changed?'File prepared':'File already in requested format',row.path);
   }
-  let head=snap.head,tree=snap.tree;
+  let head=snap.head,tree=snap.tree,publicationError=null;
   if(entries.length){
    emit('Constructing batch tree');
    for(let i=0;i<entries.length;i+=200){const t=await post('/git/trees',{base_tree:tree,tree:entries.slice(i,i+200)});if(!/^[a-f0-9]{40}$/.test(t.sha||''))throw Error('Invalid new tree');tree=t.sha;}
    emit('Creating normal commit');const commit=await post('/git/commits',{message:'Update verified private archive storage',tree,parents:[snap.head]});if(!/^[a-f0-9]{40}$/.test(commit.sha||''))throw Error('Invalid new commit');head=commit.sha;
    const branchPath='/git/refs/heads/'+snap.branch.split('/').map(encodeURIComponent).join('/');
    emit('Publishing commit without force');
-   try{await this.request(this.url(repo,branchPath),{method:'PATCH',body:{sha:head,force:false},retry:false});}catch(e){if((await repositorySnapshot(this,repo)).head!==head)throw e;}
+   try{await this.request(this.url(repo,branchPath),{method:'PATCH',body:{sha:head,force:false},retry:false});}catch(e){
+    // A lost response may conceal a successful update. Never replay PATCH.
+    if(this.stopped()||e.authFailure||e.name==='ProviderCooldownStop'||[401,403,422].includes(e.status))throw e;
+    publicationError=e;
+   }
   }
-  emit('Checking published commit and tree');const verified=await repositorySnapshot(this,repo);
-  if(verified.head!==head||verified.tree!==tree)throw Error('Batch commit readback failed');
-  const found=new Map((await auditTree(this,repo,tree)).entries.map(e=>[e.path,e]));
+  emit('Checking published commit and tree');
+  const verified=await verifyPublishedSnapshot(this,repo,snap,head,tree,{report:emit,publicationError});
+  const checkedTree=!entries.length&&treeIndex?.sha===tree?treeIndex:await indexedTree(this,repo,tree);
+  const found=checkedTree.entries;
   for(const item of proof){const entry=found.get(item.path);if(entry?.sha!==item.sha||entry.size!==item.size||entry.type!=='blob')throw Error('Published file identity differs: '+item.path);}
   emit('Remote checkpoint verified','',rows.length);
-  return {snapshot:verified,before:snap,processed:rows.length,changed:entries.length};
+  return {snapshot:verified,before:snap,processed:rows.length,changed:entries.length,treeIndex:checkedTree};
  }
  async process(row,desired){const branch=await this.repo(row.repo),meta=await this.meta(row,branch),bytes=await this.raw(row,meta);if(desired===null)return (await inspectStorage(bytes,row.sha)).encrypted;
   const next=await convertStorage(bytes,row.sha,desired);if(!next.changed)return desired;
@@ -172,7 +216,23 @@ export async function repositorySnapshot(git,repo){
  const tree=await commitRoot(git,repo,head);
  return {repo,branch,head,tree,refs:refs.length};
 }
-export async function auditRepository(git,repo,indexed,{history=false,cache=null,objects=null,report=()=>{}}={}){
+// GitHub's mutable reference listing can lag a successful non-force PATCH.
+// Only the exact pre-publication snapshot is a tolerable stale read. A third
+// head or a different tree is a real conflict, not permission to overwrite.
+export async function verifyPublishedSnapshot(git,repo,before,head,tree,{report=()=>{},publicationError=null}={}){
+ const delays=[1000,2000,4000,8000,15000,30000,60000];
+ for(let attempt=0;;attempt++){
+  if(git.stopped())throw Error('Stopped; verified commits retained');
+  const actual=await repositorySnapshot(git,repo);
+  if(actual.branch===before.branch&&actual.head===head&&actual.tree===tree)return actual;
+  const stale=head!==before.head&&actual.branch===before.branch&&actual.head===before.head&&actual.tree===before.tree;
+  if(!stale)throw Error(`Batch commit readback conflict: expected ${head}/${tree}, observed ${actual.head}/${actual.tree}; verified checkpoints retained`);
+  if(attempt===delays.length){const e=Error(`Batch publication not yet visible after readback retries: expected ${head}, still seeing ${actual.head}; resume safely without replaying the commit`);if(publicationError)e.cause=publicationError;throw e;}
+  const delay=delays[attempt];report(`Waiting for GitHub branch readback · previous commit still visible · retry ${attempt+1}/${delays.length} in ${delay/1000}s`);
+  for(let left=delay;left>0;left-=1000){if(git.stopped())throw Error('Stopped; verified commits retained');await git.pause(Math.min(left,1000));}
+ }
+}
+export async function auditRepository(git,repo,indexed,{history=false,cache=null,objects=null,report=()=>{},onTree=()=>{}}={}){
  report('Reading repository metadata');
  const info=await (await git.request(git.url(repo))).json();if(info.private!==true||info.disabled||info.archived||info.name!==repo||info.owner?.login?.toLowerCase()!==git.owner.toLowerCase()||!info.default_branch)throw Error('Unexpected or non-private repository');
  if(history)report('Checking branch and tag references');
@@ -184,7 +244,7 @@ export async function auditRepository(git,repo,indexed,{history=false,cache=null
  }
  const tip=history?refs.find(r=>r[0]==='refs/heads/'+info.default_branch)?.[1]:info.default_branch;if(!tip)throw Error('Default branch missing from reference listing');
  report('Reading current file tree');
- const root=history?await commitRoot(git,repo,tip):tip;const tree=await auditTree(git,repo,root);if(history&&tree.sha!==root)throw Error('Current tree metadata identity mismatch');const result=summarizeRepository(repo,info,tree,indexed);
+ const root=history?await commitRoot(git,repo,tip):tip;const tree=await auditTree(git,repo,root);if(history&&tree.sha!==root)throw Error('Current tree metadata identity mismatch');const result=summarizeRepository(repo,info,tree,indexed);onTree({sha:tree.sha,entries:new Map(tree.entries.map(e=>[e.path,e]))});
  if(history){report('Inspecting reachable historical commits and trees');result.head=tip;Object.assign(result,await scanHistory(git,repo,tree,refs,{report,objects}));if(result.largestHistoricalBlob>=AUDIT_LIMITS.objectBytes)result.issues.push('Historical blob at or above 100 MiB');report('Verifying references did not change');const after=await historyRefs(git,repo);if(JSON.stringify(after)!==JSON.stringify(refs))throw Error('Repository refs changed during audit; retry');historyBudget(result);await cache?.set(repo,{key,result});}
  return result;
 }

@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import shutil
 
-FILES = ('reusable/open_reader_encrypt.py', 'reusable/encrypt/index.html',
+FILES = ('reusable/open_reader_encrypt.py', 'reusable/manual_direct_upload.js', 'reusable/encrypt/index.html',
          'reusable/encrypt/style.css', 'reusable/encrypt/app.mjs',
          'reusable/encrypt/git.mjs', 'reusable/encrypt/codec.mjs', 'reusable/encrypt/history.mjs', 'reusable/encrypt/diagnostics.mjs',
          'reusable/worker_addon/comic_storage_codec.mjs',
@@ -26,16 +26,19 @@ def stage_assets(root, stage):
         raise RuntimeError('Encrypt: homepage theme not found')
     target = stage / 'encrypt'
     target.mkdir(exist_ok=True)
+    # Always stage the exact shared module used in the revision digest.
+    shutil.copy2(root / 'reusable/manual_direct_upload.js', stage / 'manual-direct-upload.js')
     for file in ('style.css', 'app.mjs', 'git.mjs', 'codec.mjs', 'history.mjs', 'diagnostics.mjs'):
         shutil.copy2(root / 'reusable/encrypt' / file, target / file)
     if (target / 'codec.mjs').read_bytes() != (root / 'reusable/worker_addon/comic_storage_codec.mjs').read_bytes():
         raise RuntimeError('Browser and Worker storage codec mismatch')
     page = (root / 'reusable/encrypt/index.html').read_text(encoding='utf-8')
-    revision = hashlib.sha256(b''.join((target / f).read_bytes() for f in ('app.mjs', 'git.mjs', 'history.mjs', 'codec.mjs', 'diagnostics.mjs'))).hexdigest()[:16]
+    revision = hashlib.sha256(b''.join((target / f).read_bytes() for f in ('app.mjs', 'git.mjs', 'history.mjs', 'codec.mjs', 'diagnostics.mjs')) + (root / 'reusable/manual_direct_upload.js').read_bytes()).hexdigest()[:16]
     for filename in ('app.mjs', 'git.mjs', 'history.mjs'):
         path = target / filename
         code = path.read_text(encoding='utf-8')
         code = re.sub(r"(from ['\"]\./(?:git|history|codec|diagnostics)\.mjs)(['\"])", lambda m: m[1] + '?v=' + revision + m[2], code)
+        code = code.replace("'../manual-direct-upload.js'", "'../manual-direct-upload.js?v=" + revision + "'")
         path.write_text(code, encoding='utf-8')
     page = page.replace('src="./app.mjs"', 'src="./app.mjs?v=' + revision + '"')
     (target / 'index.html').write_text(page.replace('<!-- ENCRYPT_THEME -->', '<style>:root{' + tokens[0] + '}</style>', 1), encoding='utf-8')
