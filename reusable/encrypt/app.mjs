@@ -1,8 +1,8 @@
 import {retryAuthorization,metadataCache,auditReadWaves} from './history.mjs';
-import {GitArchive,safePlan,nativePlan,auditRepository,repositorySnapshot,previouslyCleanSummary,auditTree,summarizeRepository,AUDIT_LIMITS,indexedTree,migrateBatchCheckpoint,receiptKey,receiptMatches} from './git.mjs';
+import {GitArchive,safePlan,nativePlan,auditRepository,repositorySnapshot,previouslyCleanSummary,auditTree,summarizeRepository,AUDIT_LIMITS,indexedTree,migrateBatchCheckpoint,receiptKey,receiptMatches,assertSnapshotArchive,sizeSaveBatch} from './git.mjs';
 import {digest} from './codec.mjs';
 import {sampleOrdered,readerSamples,snapshotEvidence,verifyReaderPage} from './diagnostics.mjs';
-import {quotaFetch,limited} from '../manual-direct-upload.js';
+import {quotaFetch,limited,FREE_QUOTA} from '../manual-direct-upload.js';
 const $=s=>document.querySelector(s),grid=$('#grid'),save=$('#save'),verify=$('#verify'),cancel=$('#cancel'),audit=$('#audit'),progress=$('#progress');
 const visibleSelections=new Map();
 const te=new TextEncoder();let comics=[],artwork=new Map(),states=new Map(),desired=new Map(),dirty=new Set(),owner='',busy=false,stopped=false;
@@ -92,7 +92,7 @@ async function verifyImportCatalog(c){
 }
 async function plan(c,requireStreaming=false){const slug=c.slug;if(/^import-[a-f0-9]{32}$/.test(slug))return safePlan(slug,(await site('/api/encrypt/manual-plan/'+slug)).files);const [manifest,overrides]=await Promise.all([site('/api/encrypt/manifest/'+slug),site('/api/encrypt/overrides/'+slug)]);if(requireStreaming&&manifest.chapters.some(ch=>ch.images.some(im=>!im.placeholder&&!im.github||!im.placeholder&&!String(im.url||'').startsWith('/api/github-image/'))))throw Error('Comic must use the GitHub streaming reader before conversion');return nativePlan(slug,manifest,overrides.files);}
 async function record(c,flag,state,fingerprint){const value={slug:c.slug,desired:flag,status:state,fingerprint};await site('/api/encrypt/state',value);states.set(c.slug,{...value,desired:flag?1:0});}
-function historyAdvisory(s){return /^(Obsolete reachable blobs|Multiple archive commits|History repair requires|Accumulated reachable history exceeds 700 MiB)/.test(s);}
+function historyAdvisory(s){return /^(Obsolete reachable blobs|Multiple archive commits|History repair requires|Accumulated reachable history exceeds |Historical blob at or above |GitHub reported repository size exceeds )/.test(s);}
 async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matchesOnly=mode==='verify-matches';if(resumeOnly)mode='audit';if(matchesOnly)mode='verify';const selected=matchesOnly?matchingComics():comics.filter(c=>mode==='verify'||mode==='audit'||dirty.has(c.slug));if(!selected.length)return;busy=true;stopped=false;currentWork=mode==='audit'?{mode:'audit'}:null;$('#current-work').hidden=true;activityLast.clear();logActivity('Starting '+mode);progress.hidden=false;progress.removeAttribute('value');render();let complete=0,total=0,failures=[];$('#audit-results').hidden=true;
  let activeSlug='',auditAuthFailed=false;const warnings=[];let phaseReport=(repo,text)=>{logActivity((repo?repo+': ':'')+text,repo||'global');status(text);if(currentWork?.repo===repo)paintWork(text);};
  const shouldStop=()=>stopped||auditAuthFailed;
@@ -160,7 +160,7 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
       await verifyImportCatalog(c);files=await plan(c,true);if(!files.length)throw Error('No indexed source files');fingerprint=await digest(te.encode(JSON.stringify(files)));total+=files.length;progress.max=Math.max(1,total);paintOverall();
       await record(c,target,'pending',fingerprint);
       const groups=new Map();for(const row of files){if(!groups.has(row.repo))groups.set(row.repo,[]);groups.get(row.repo).push(row);}
-      const checkpoints=metadataCache(owner+':browser-save-v1'),objects=metadataCache(owner),receipts=metadataCache(owner+':browser-file-receipts-v1'),historySummaries=metadataCache(owner+':save-history-summary-v1');
+      const checkpoints=metadataCache(owner+':browser-save-v1'),objects=metadataCache(owner),receipts=metadataCache(owner+':browser-file-receipts-v1'),historySummaries=metadataCache(owner+':save-history-summary-v1'),capacityLedger=metadataCache(owner+':snapshot-capacity-v1');
       for(const [repo,rows] of groups){
        if(stopped)throw Error('Stopped');beginWork(repo,rows.length);
        status(`Preparing ${c.title}`,repo+' · checking repository capacity');
@@ -168,9 +168,9 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
        const before=await auditRepository(git,repo,new Set(rows.map(r=>r.path)),{history:true,objects,cache:historySummaries,onTree:t=>{treeIndex=t;},report:t=>{logActivity(repo+': '+t,repo);paintWork(t);}});
        const hardIssues=before.issues.filter(x=>!historyAdvisory(x));
        if(hardIssues.length)throw Error(repo+': capacity check blocked changes: '+hardIssues.join('; '));
-       if(before.reachableBlobBytes+before.liveBytes>=AUDIT_LIMITS.repoBytes)throw Error(repo+': insufficient measured history headroom for a normal commit');
        const key=c.slug+':'+repo,hash=await digest(te.encode(JSON.stringify([target,rows])));let actual=await repositorySnapshot(git,repo);
        if(actual.head!==before.head||actual.tree!==before.tree)throw Error('Repository changed during capacity check; retry');
+       assertSnapshotArchive(actual);
        const prior=await checkpoints.get(key);let offset=0;
        if(!treeIndex)treeIndex=await indexedTree(git,repo,actual.tree);
        if(prior?.fingerprint===hash&&prior.head===actual.head&&prior.tree===actual.tree&&Number.isInteger(prior.done)&&prior.done>=0&&prior.done<=rows.length){offset=prior.done;await migrateBatchCheckpoint(git,repo,rows,target,prior,hash,treeIndex,receipts);}
@@ -181,25 +181,48 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
        // verified runs without even entering the batch transport.
        const remembered=receipts.getMany?await receipts.getMany(rows.slice(offset).map(receiptKey)):new Map();
        const startSnapshot=actual;
-       addChange({repo,operation:'browser save',state:'started',reason:'Verified archive update through GitHub App; existing history preserved',before:snapshotEvidence(actual)});
+       // Reported size can lag GC. Preserve a conservative high-water estimate
+       // of uploads across reloads. Never credit compaction as physical GC.
+       const previousCapacity=await capacityLedger.get(repo);
+       // Reconcile a provider-observed size decrease (GC) rather than permanently
+       // locking a repository after a previous conservative reservation.
+       const oldReserve=Number(previousCapacity?.reported)>before.reportedBytes?0:Number(previousCapacity?.reserved)||0;
+       let reserved=Math.max(before.reportedBytes,before.reachableBlobBytes,before.liveBytes,oldReserve);
+       if(!Number.isFinite(reserved))throw Error('Repository storage measurement unavailable');
+       const capacity=()=>Math.max(0,AUDIT_LIMITS.repoBytes-reserved-1024**2);
+       const reserveBytes=async size=>{if(size>capacity())throw Error('Repository storage headroom exhausted; GitHub garbage collection is provider-controlled');reserved+=size;await capacityLedger.set(repo,{reserved,reported:before.reportedBytes});};
+       const compactCurrent=async()=>{const receipt=await git.processBatch([],target,{expected:actual,treeIndex,receipts,onProgress:e=>browserProgress({...e,repo,processed:offset,checkpoint:offset})});actual=receipt.snapshot;treeIndex=receipt.treeIndex;await checkpoints.set(key,{fingerprint:hash,head:actual.head,tree:actual.tree,done:offset});addChange({repo,operation:'automatic snapshot compaction',state:'remote verified',reason:'Existing reachable history removed; live tree preserved',before:snapshotEvidence(receipt.before),after:snapshotEvidence(actual)});};
+       // If the previous implementation already filled the repository, repair
+       // reachable history first without uploading any image bytes. Do not claim
+       // that the provider has reclaimed physical storage after this operation.
+       if(actual.parentCount>0&&(capacity()===0||rows.slice(offset,offset+1).some(r=>treeIndex.entries.get(r.path)?.size>capacity())))await compactCurrent();
+       addChange({repo,operation:'browser save',state:'started',reason:'Size-aware verified parentless archive snapshots; obsolete history removed on each publication',before:snapshotEvidence(actual)});
        while(offset<rows.length){
         if(stopped)throw Error('Stopped');
         const first=offset;
         if(treeIndex?.sha===actual.tree){while(offset<rows.length){const row=rows[offset],entry=treeIndex.entries.get(row.path);if(entry?.type!=='blob'||!['100644','100755'].includes(entry.mode)||!receiptMatches(remembered.get(receiptKey(row)),row,target,entry))break;offset++;}}
         if(offset>first){complete+=offset-first;progress.value=complete;paintOverall();await checkpoints.set(key,{fingerprint:hash,head:actual.head,tree:actual.tree,done:offset});browserProgress({repo,stage:'Verified files reused without downloads',processed:offset,checkpoint:offset});if(offset===rows.length)break;}
-        const base=offset,batch=rows.slice(base,base+32);
-        const receipt=await git.processBatch(batch,target,{expected:actual,receipts,treeIndex,onProgress:e=>browserProgress({...e,repo,processed:base+(e.processed||0),checkpoint:base+(e.checkpoint||0)})});
+        const base=offset,firstSize=treeIndex.entries.get(rows[base].path)?.size||0;
+        // Allow a read-only proof for an already-correct file at zero headroom;
+        // reserveBytes still prevents any new upload until capacity is available.
+        const {rows:batch,bytes}=sizeSaveBatch(rows,base,treeIndex,{byteBudget:Math.min(AUDIT_LIMITS.volumeBytes,Math.max(capacity(),firstSize)),writeBudget:FREE_QUOTA.writesMinute});
+        logActivity(`${repo}: batch ${batch.length} files · ${(bytes/1024**2).toFixed(2)} MiB · provider write budget ${FREE_QUOTA.writesMinute}`);
+        const receipt=await git.processBatch(batch,target,{expected:actual,receipts,treeIndex,reserveBytes,onProgress:e=>browserProgress({...e,repo,processed:base+(e.processed||0),checkpoint:base+(e.checkpoint||0)})});
         actual=receipt.snapshot;treeIndex=receipt.treeIndex||null;offset+=batch.length;
         await checkpoints.set(key,{fingerprint:hash,head:actual.head,tree:actual.tree,done:offset});
         browserProgress({repo,stage:'Remote batch verified',processed:offset,checkpoint:offset});
         addChange({repo,operation:'browser save batch',state:'remote verified',reason:`${offset}/${rows.length} files checked`,before:snapshotEvidence(receipt.before),after:snapshotEvidence(actual)});
         complete+=batch.length;progress.value=complete;paintOverall();
        }
+       if(actual.parentCount>0)await compactCurrent();
        paintWork('Post-save capacity audit');const measured=await auditRepository(git,repo,new Set(rows.map(r=>r.path)),{history:true,objects,cache:historySummaries,report:t=>{logActivity(repo+': '+t,repo);paintWork(t);}});
        if(measured.head!==actual.head||measured.tree!==actual.tree)throw Error('Repository changed during post-save audit');
-       const unresolved=measured.issues.filter(x=>!historyAdvisory(x));
+       const unresolved=measured.issues.filter(x=>!x.startsWith('GitHub reported repository size exceeds'));
+       if(measured.commits!==1||measured.refs!==1||measured.historicalOnlyBlobs!==0)throw Error('Post-save verification did not prove a single reachable snapshot');
        addChange({repo,operation:'post-save audit',state:measured.issues.length?'findings remain':'capacity check passed',reason:measured.issues.join('; ')||'Measured repository limits passed',before:snapshotEvidence(startSnapshot),after:snapshotEvidence(measured)});
        if(unresolved.length)throw Error(repo+': post-save capacity issues: '+unresolved.join('; '));
+       const retained=measured.reportedBytes<before.reportedBytes?Math.max(measured.reportedBytes,measured.reachableBlobBytes,measured.liveBytes):Math.max(reserved,measured.reportedBytes,measured.reachableBlobBytes);
+       await capacityLedger.set(repo,{reserved:retained,reported:measured.reportedBytes});
        if(measured.issues.length){const note=repo+': '+measured.issues.join('; ');warnings.push(note);logActivity('Capacity advisory: '+note);}
        verified+=rows.length;paintOverall();paintWork('Repository verified');
       }
@@ -211,7 +234,7 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
   }
  }finally{logActivity(`${mode} finished · ${complete} completed · ${failures.length} errors${stopped?' · stopped':''}`);if(auditHeartbeat!==null)clearInterval(auditHeartbeat);busy=false;git.clearCredentials();render();const heading=stopped?'Stopped; verified commits retained.':failures.length?'Completed with errors.':warnings.length?'Save verified; history advisories remain.':'All selected work verified.';if(mode!=='audit')status(heading,`${complete} / ${total} source files verified.${failures.length?' '+failures.join(' | '):''}${warnings.length?' History advisories: '+warnings.join(' | '):''}`);else if($('#audit-results').hidden)status('Repository audit did not finish.',failures.join(' | '));}
 }
-async function start(mode){if(navigator.locks){await navigator.locks.request('open-reader-encrypt-migration',{ifAvailable:true},async lock=>{if(!lock){status('A migration is already running in another tab.');return;}await run(mode);});}else await run(mode);}
+async function start(mode){if(mode==='save'&&!navigator.locks)throw Error('Save requires browser Web Locks to prevent simultaneous archive updates; use a current Chrome or Edge browser');if(navigator.locks){await navigator.locks.request('open-reader-encrypt-migration',{ifAvailable:true},async lock=>{if(!lock){status('A migration is already running in another tab.');return;}await run(mode);});}else await run(mode);}
 $('#search').oninput=render;$('#check-all').onclick=checkAllComics;save.onclick=()=>start('save').catch(e=>status(e.message));verify.onclick=()=>start('verify').catch(e=>status(e.message));$('#verify-matches').onclick=()=>start('verify-matches').catch(e=>status(e.message));audit.onclick=()=>start('audit').catch(e=>status(e.message));$('#resume-audit').onclick=()=>start('resume').catch(e=>status(e.message));cancel.onclick=()=>{stopped=true;cancel.disabled=true;status('Stopping after current request…');};window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
 let loadingCatalog=false;
 async function load(){

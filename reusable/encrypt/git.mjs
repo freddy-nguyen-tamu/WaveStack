@@ -64,11 +64,11 @@ export class GitArchive {
  clearCredentials(){this.credentials.clear();}
  async access(repo,refresh=false){if(typeof this.token!=='function')return this.token;if(refresh)this.credentials.delete(repo);const old=this.credentials.get(repo);if(old&&Date.parse(old.expires_at)>this.clock()+120000)return old.token;const t=await this.token(repo);if(t?.owner!==this.owner||t.repo!==repo||typeof t.token!=='string'||!t.token||!Number.isFinite(Date.parse(t.expires_at))||Date.parse(t.expires_at)<=this.clock()+120000){const e=Error('Invalid scoped GitHub App credential');e.authFailure=true;throw e;}this.credentials.set(repo,t);return t.token;}
  url(repo,rest=''){return `https://api.github.com/repos/${this.owner}/${repo}${rest}`;}
- async request(url,{method='GET',body,accept='application/vnd.github+json',retry=true}={}){
+ async request(url,{method='GET',body,accept='application/vnd.github+json',retry=true,beforeAttempt=null}={}){
   const match=new URL(url).pathname.match(/^\/repos\/([^/]+)\/([^/]+)(?:\/|$)/);if(!match||match[1]!==this.owner||new URL(url).origin!=='https://api.github.com')throw Error('Unexpected GitHub URL');const repo=match[2];let attempt=0,throttles=0,renewed=false;for(;;){
    if(this.stopped())throw Error('Stopped; verified commits retained');
    if(method!=='GET'){const wait=1100-(this.clock()-this.lastWrite);if(wait>0)await this.pause(wait);this.lastWrite=this.clock();}
-   let response;const credential=await this.access(repo);
+   let response;const credential=await this.access(repo);if(beforeAttempt){await beforeAttempt();if(this.stopped())throw Error('Stopped before publication');}
    try{response=await this.fetcher(url,{method,headers:{Authorization:'Bearer '+credential,Accept:accept,'X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});}catch(e){if(method!=='GET'||!retry||attempt++>=4)throw e;this.report(`${repo}: network error ${e.name||'Error'}; retry ${attempt} in ${2**attempt}s`,repo);await this.pause(1000*2**attempt);continue;}
    if(response.ok)return response;
    if(response.status===401&&typeof this.token==='function'&&!renewed){renewed=true;await this.access(repo,true);continue;}
@@ -88,11 +88,13 @@ export class GitArchive {
  contents(row,branch){return this.url(row.repo,'/contents/'+row.path.split('/').map(encodeURIComponent).join('/')+'?ref='+encodeURIComponent(branch));}
  async meta(row,branch){const meta=await (await this.request(this.contents(row,branch),{accept:'application/vnd.github.object+json'})).json();if(meta.type!=='file'||meta.path!==row.path||!/^[a-f0-9]{40}$/.test(meta.sha||'')||!Number.isSafeInteger(meta.size)||meta.size<1)throw Error('Unexpected GitHub file metadata: '+row.path);return meta;}
  async raw(row,meta){const resp=await this.request(this.url(row.repo,'/git/blobs/'+meta.sha),{accept:'application/vnd.github.raw+json'});let bytes=new Uint8Array(await resp.arrayBuffer());if(bytes.length!==meta.size||await gitSha(bytes)!==meta.sha){let b;try{b=JSON.parse(new TextDecoder().decode(bytes))}catch{}if(b?.encoding==='base64'&&typeof b.content==='string')bytes=Uint8Array.from(atob(b.content.replace(/\s/g,'')),x=>x.charCodeAt(0));if(bytes.length!==meta.size||await gitSha(bytes)!==meta.sha)throw Error('GitHub blob readback mismatch: '+row.path);}return bytes;}
- async processBatch(rows,desired,{expected=null,onProgress=()=>{},receipts=null,treeIndex=null}={}){
-  if(!rows.length)throw Error('Empty repository batch');
-  const repo=rows[0].repo;if(rows.some(r=>r.repo!==repo))throw Error('Mixed repository batch');
+ async processBatch(rows,desired,{expected=null,onProgress=()=>{},receipts=null,treeIndex=null,reserveBytes=async()=>{}}={}){
+  if(!rows.length&&!expected?.repo)throw Error('Empty repository batch');
+  const repo=rows[0]?.repo||expected.repo;if(rows.some(r=>r.repo!==repo))throw Error('Mixed repository batch');
   const snap=await repositorySnapshot(this,repo),entries=[],proof=[];
+  assertSnapshotArchive(snap);
   if(expected&&(expected.head!==snap.head||expected.tree!==snap.tree||expected.branch!==snap.branch))throw Error('Repository changed before batch; retry from verified state');
+  if(!treeIndex||treeIndex.sha!==snap.tree)treeIndex=await indexedTree(this,repo,snap.tree);
   let processed=0;
   const emit=(stage,path='',checkpoint=0)=>onProgress({repo,stage,path,processed,checkpoint});
   const post=async(path,body)=>(await (await this.request(this.url(repo,path),{method:'POST',body,retry:false})).json());
@@ -100,8 +102,7 @@ export class GitArchive {
    if(this.stopped())throw Error('Stopped; verified commits retained');
    const pinned=treeIndex?.sha===snap.tree?treeIndex.entries.get(row.path):null;
    if(treeIndex?.sha===snap.tree&&(!pinned||pinned.type!=='blob'||!['100644','100755'].includes(pinned.mode)))throw Error('Indexed file missing or not regular: '+row.path);
-   if(!pinned)emit('Reading file metadata',row.path);
-   const meta=pinned||await this.meta(row,snap.head);
+   const meta=pinned;if(!meta)throw Error('Missing pinned file metadata');
    const prior=await receipts?.get(receiptKey(row));
    if(receiptMatches(prior,row,desired,meta)){
     proof.push({path:row.path,sha:meta.sha,size:meta.size});processed++;emit('Previously verified file reused',row.path);continue;
@@ -112,47 +113,43 @@ export class GitArchive {
    let sha=meta.sha;
    if(next.changed){
     emit('Calculating new blob hash',row.path);sha=await gitSha(next.bytes);
+    await reserveBytes(next.bytes.length);
     emit('Uploading verified blob',row.path);const created=await post('/git/blobs',{content:b64(next.bytes),encoding:'base64'});
     if(created.sha!==sha)throw Error('Blob creation verification failed');
-    entries.push({path:row.path,mode:'100644',type:'blob',sha});
+    entries.push({path:row.path,mode:meta.mode,type:'blob',sha});
    }
    // A candidate is safe before publication: it is reusable only when the
    // current pinned remote tree contains this exact checked Git object.
    await receipts?.set(receiptKey(row),fileReceipt(row,desired,sha,next.bytes.length));
    proof.push({path:row.path,sha,size:next.bytes.length});processed++;emit(next.changed?'File prepared':'File already in requested format',row.path);
   }
-  let head=snap.head,tree=snap.tree,publicationError=null;
-  if(entries.length){
-   emit('Constructing batch tree');
-   for(let i=0;i<entries.length;i+=200){const t=await post('/git/trees',{base_tree:tree,tree:entries.slice(i,i+200)});if(!/^[a-f0-9]{40}$/.test(t.sha||''))throw Error('Invalid new tree');tree=t.sha;}
-   emit('Creating normal commit');const commit=await post('/git/commits',{message:'Update verified private archive storage',tree,parents:[snap.head]});if(!/^[a-f0-9]{40}$/.test(commit.sha||''))throw Error('Invalid new commit');head=commit.sha;
+  let head=snap.head,tree=snap.tree,publicationError=null,checkedTree=treeIndex;
+  const needsRoot=entries.length>0||snap.parentCount>0;
+  if(needsRoot){
+   if(entries.length){emit('Constructing batch tree');const t=await post('/git/trees',{base_tree:tree,tree:entries});if(!oid(t.sha))throw Error('Invalid new tree');tree=t.sha;checkedTree=await indexedTree(this,repo,tree);assertTreeReplacement(treeIndex,checkedTree,entries);}
+   // Validate the full replacement tree BEFORE moving the ref. It must preserve
+   // every untouched blob and mode, including non-image archive metadata.
+   for(const item of proof){const entry=checkedTree.entries.get(item.path);if(entry?.sha!==item.sha||entry.size!==item.size||entry.type!=='blob')throw Error('Prepared file identity differs: '+item.path);}
+   emit('Creating parentless archive snapshot');const commit=await post('/git/commits',{message:'Replace verified private archive snapshot',tree,parents:[]});if(!oid(commit.sha)||commit.tree?.sha!==tree||!Array.isArray(commit.parents)||commit.parents.length!==0)throw Error('GitHub did not create a verified parentless commit');head=commit.sha;
    const branchPath='/git/refs/heads/'+snap.branch.split('/').map(encodeURIComponent).join('/');
-   emit('Publishing commit without force');
-   try{await this.request(this.url(repo,branchPath),{method:'PATCH',body:{sha:head,force:false},retry:false});}catch(e){
-    // A lost response may conceal a successful update. Never replay PATCH.
-    if(this.stopped()||e.authFailure||e.name==='ProviderCooldownStop'||[401,403,422].includes(e.status))throw e;
-    publicationError=e;
+   const guard=async()=>{const current=await repositorySnapshot(this,repo);assertSnapshotArchive(current);if(current.head!==snap.head||current.tree!==snap.tree||current.branch!==snap.branch)throw Error('Repository changed before snapshot replacement; refusing overwrite');
+    const exact=await (await this.request(this.url(repo,'/git/ref/heads/'+snap.branch.split('/').map(encodeURIComponent).join('/')))).json();if(exact.ref!=='refs/heads/'+snap.branch||exact.object?.sha!==snap.head||exact.object?.type!=='commit')throw Error('Direct branch reference differs; refusing overwrite');};
+   emit('Publishing single snapshot');
+   // REST ref updates do not offer compare-and-swap. Require exclusive use of
+   // this archive; recheck refs immediately before every attempted PATCH,
+   // including retries after quota waits. Never blindly replay an uncertain PATCH.
+   let guarded=false;try{await this.request(this.url(repo,branchPath),{method:'PATCH',body:{sha:head,force:true},retry:false,beforeAttempt:async()=>{guarded=false;await guard();guarded=true;}});}catch(e){
+    if(!guarded||this.stopped()||e.authFailure||e.name==='ProviderCooldownStop'||[401,403,422].includes(e.status))throw e;publicationError=e;
    }
   }
-  emit('Checking published commit and tree');
-  const verified=await verifyPublishedSnapshot(this,repo,snap,head,tree,{report:emit,publicationError});
-  const checkedTree=!entries.length&&treeIndex?.sha===tree?treeIndex:await indexedTree(this,repo,tree);
-  const found=checkedTree.entries;
-  for(const item of proof){const entry=found.get(item.path);if(entry?.sha!==item.sha||entry.size!==item.size||entry.type!=='blob')throw Error('Published file identity differs: '+item.path);}
+  emit('Checking published single snapshot');
+  const verified=await verifyPublishedSnapshot(this,repo,snap,head,tree,{report:emit,publicationError,requireRoot:true});
+  for(const item of proof){const entry=checkedTree.entries.get(item.path);if(entry?.sha!==item.sha||entry.size!==item.size||entry.type!=='blob')throw Error('Published file identity differs: '+item.path);}
   emit('Remote checkpoint verified','',rows.length);
   return {snapshot:verified,before:snap,processed:rows.length,changed:entries.length,treeIndex:checkedTree};
  }
- async process(row,desired){const branch=await this.repo(row.repo),meta=await this.meta(row,branch),bytes=await this.raw(row,meta);if(desired===null)return (await inspectStorage(bytes,row.sha)).encrypted;
-  const next=await convertStorage(bytes,row.sha,desired);if(!next.changed)return desired;
-  const expected=await gitSha(next.bytes),url=this.contents(row,branch).split('?')[0];
-  try{const result=await (await this.request(url,{method:'PUT',body:{message:desired?'Update private archive storage encoding':'Restore original archive bytes',content:b64(next.bytes),sha:meta.sha,branch},retry:false})).json();if(result?.content?.sha!==expected)throw Error('GitHub returned an unexpected committed blob');}catch(e){
-   // A connection loss can occur after GitHub committed. Reconcile using
-   // the current remote tree; never blindly repeat a mutation.
-   if(this.stopped()||e.status===401||e.authFailure)throw e;const current=await this.meta(row,branch);if(current.sha!==expected)throw e;
-  }
-  const readback=await this.meta(row,branch);if(readback.sha!==expected||readback.size!==next.bytes.length)throw Error('Remote commit verification failed: '+row.path);
-  return desired;
- }
+ async process(row,desired){if(desired!==null)throw Error('Use verified snapshot Save for writes');const branch=await this.repo(row.repo),meta=await this.meta(row,branch),bytes=await this.raw(row,meta);return (await inspectStorage(bytes,row.sha)).encrypted;}
+
 }
 
 // Metadata-only repository capacity audit. Never fetch a blob or rewrite a ref.
@@ -211,21 +208,46 @@ export async function commitRoot(git,repo,head){
  return commit.tree.sha;
 }
 export async function repositorySnapshot(git,repo){
- const branch=await git.repo(repo),refs=await historyRefs(git,repo),head=refs.find(r=>r[0]==='refs/heads/'+branch)?.[1];
+ const branch=await git.repo(repo),refs=await historyRefs(git,repo),head=refs.find(r=>r[0]==='refs/heads/'+branch&&r[2]==='commit')?.[1];
  if(!head)throw Error('Default branch missing');
- const tree=await commitRoot(git,repo,head);
- return {repo,branch,head,tree,refs:refs.length};
+ const commit=await (await git.request(git.url(repo,'/git/commits/'+head))).json();
+ if(commit.sha!==head||!oid(commit.tree?.sha))throw Error('Invalid commit root tree identity');
+ const parentCount=Array.isArray(commit.parents)&&commit.parents.every(p=>oid(p.sha))?commit.parents.length:null;
+ return {repo,branch,head,tree:commit.tree.sha,refs:refs.length,parentCount};
+}
+export function assertSnapshotArchive(snap){
+ if(!/^[a-z0-9][a-z0-9-]{0,159}-vol-[0-9]{3,16}$/.test(snap.repo)||snap.refs!==1||!Number.isSafeInteger(snap.parentCount)||snap.parentCount<0)throw Error('Single-snapshot Save requires a dedicated archive with exactly one branch and no tags; shared or unverified repositories cannot be rewritten');
+}
+export function assertTreeReplacement(before,after,changes){
+ const replacements=new Map(changes.map(e=>[e.path,e]));
+ if(before.entries.size!==after.entries.size)throw Error('Replacement tree path count changed');
+ for(const [path,old] of before.entries){const now=after.entries.get(path),change=replacements.get(path);if(!now||now.type!==old.type||now.mode!==old.mode)throw Error('Replacement tree changed path or mode: '+path);
+  if(old.type==='tree')continue;
+  if(now.sha!==(change?.sha||old.sha)||now.size!==old.size)throw Error('Replacement tree changed unexpected object: '+path);
+ }
+ for(const [path] of replacements)if(!before.entries.has(path))throw Error('Replacement added unplanned path: '+path);
+}
+// Bound a batch by byte capacity AND worst-case REST writes, not a fixed image
+// count. No Cloudflare image upload: bytes go directly between browser/GitHub.
+export function sizeSaveBatch(rows,offset,index,{byteBudget=AUDIT_LIMITS.volumeBytes,writeBudget=60}={}){
+ if(!index?.entries||!Number.isFinite(byteBudget)||byteBudget<0||!Number.isInteger(writeBudget)||writeBudget<4)throw Error('Invalid batch capacity');
+ let bytes=0,end=offset;const maxFiles=writeBudget-3; // blob + tree + commit + ref
+ while(end<rows.length&&end-offset<maxFiles){const row=rows[end],entry=index.entries.get(row.path);if(entry?.type!=='blob'||!['100644','100755'].includes(entry.mode)||!Number.isSafeInteger(entry.size)||entry.size<1||entry.size>=AUDIT_LIMITS.objectBytes)throw Error('Invalid or oversized indexed file: '+row.path);
+  if(bytes+entry.size>byteBudget)break;bytes+=entry.size;end++;
+ }
+ if(end===offset&&offset<rows.length)throw Error('Insufficient repository storage headroom for next file; waiting for provider garbage collection may be necessary');
+ return {rows:rows.slice(offset,end),bytes};
 }
 // GitHub's mutable reference listing can lag a successful non-force PATCH.
 // Only the exact pre-publication snapshot is a tolerable stale read. A third
 // head or a different tree is a real conflict, not permission to overwrite.
-export async function verifyPublishedSnapshot(git,repo,before,head,tree,{report=()=>{},publicationError=null}={}){
+export async function verifyPublishedSnapshot(git,repo,before,head,tree,{report=()=>{},publicationError=null,requireRoot=false}={}){
  const delays=[1000,2000,4000,8000,15000,30000,60000];
  for(let attempt=0;;attempt++){
   if(git.stopped())throw Error('Stopped; verified commits retained');
   const actual=await repositorySnapshot(git,repo);
-  if(actual.branch===before.branch&&actual.head===head&&actual.tree===tree)return actual;
-  const stale=head!==before.head&&actual.branch===before.branch&&actual.head===before.head&&actual.tree===before.tree;
+  if(actual.branch===before.branch&&actual.head===head&&actual.tree===tree){if(requireRoot&&(actual.refs!==1||actual.parentCount!==0))throw Error('Published archive is not a sole parentless snapshot');return actual;}
+  const stale=head!==before.head&&actual.branch===before.branch&&actual.head===before.head&&actual.tree===before.tree&&(!requireRoot||actual.refs===1);
   if(!stale)throw Error(`Batch commit readback conflict: expected ${head}/${tree}, observed ${actual.head}/${actual.tree}; verified checkpoints retained`);
   if(attempt===delays.length){const e=Error(`Batch publication not yet visible after readback retries: expected ${head}, still seeing ${actual.head}; resume safely without replaying the commit`);if(publicationError)e.cause=publicationError;throw e;}
   const delay=delays[attempt];report(`Waiting for GitHub branch readback · previous commit still visible · retry ${attempt+1}/${delays.length} in ${delay/1000}s`);
