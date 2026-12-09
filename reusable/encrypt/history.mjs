@@ -16,14 +16,14 @@ export async function auditDelay(ms,{pause,report=()=>{},stopped=()=>false,label
  for(let left=ms;left>0;left-=1000){if(stopped())throw Error('Stopped');report(`${label} · retry in ${Math.ceil(left/1000)}s`);await pause(Math.min(1000,left));}
  if(stopped())throw Error('Stopped');
 }
-export async function retryAuthorization(request,{pause,report=()=>{},stopped=()=>false,attempts=6}={}){
+export async function retryAuthorization(request,{pause,report=()=>{},stopped=()=>false,attempts=6,retryable=retryableAuditError}={}){
  for(let i=0;;i++){
   if(stopped())throw Error('Stopped');
-  let response;try{response=await request();}catch(e){if(stopped()||i>=attempts-1||!retryableAuditError(e))throw e;}
+  let response;try{response=await request();}catch(e){if(stopped()||i>=attempts-1||!retryable(e))throw e;}
   if(response){
    if(!TEMP_HTTP.has(response.status)||i>=attempts-1)return response;
    const detail=await response.clone?.().text().catch(()=> '')||'';
-   if(!retryableAuditError({status:response.status,message:detail}))return response;
+   if(!retryable({status:response.status,message:detail}))return response;
   }
   const retry=response?.headers?.get('Retry-After');const after=retry?(/^\d+(?:\.\d+)?$/.test(retry)?Number(retry)*1000:Math.max(0,Date.parse(retry)-Date.now())||0):0;
   await auditDelay(Math.max(after,Math.min(60,2**(i+1))*1000),{pause,report,stopped,label:'GitHub App temporarily unavailable'});

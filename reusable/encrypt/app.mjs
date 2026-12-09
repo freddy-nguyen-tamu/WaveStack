@@ -1,12 +1,37 @@
-import {retryAuthorization,metadataCache,auditReadWaves} from './history.mjs';
+import {retryAuthorization,retryableAuditError,metadataCache,auditReadWaves} from './history.mjs';
 import {GitArchive,safePlan,nativePlan,auditRepository,repositorySnapshot,previouslyCleanSummary,auditTree,summarizeRepository,AUDIT_LIMITS,indexedTree,migrateBatchCheckpoint,receiptKey,receiptMatches,assertSnapshotArchive,sizeSaveBatch} from './git.mjs';
 import {digest} from './codec.mjs';
 import {sampleOrdered,readerSamples,snapshotEvidence,verifyReaderPage} from './diagnostics.mjs';
-import {quotaFetch,limited,FREE_QUOTA,mergeNativeGitCooldown} from '../manual-direct-upload.js';
+import {quotaFetch,limited,FREE_QUOTA,mergeNativeGitCooldown,resourceError,dailyQuota} from '../manual-direct-upload.js';
 const $=s=>document.querySelector(s),grid=$('#grid'),save=$('#save'),verify=$('#verify'),cancel=$('#cancel'),audit=$('#audit'),progress=$('#progress');
 const visibleSelections=new Map();
 const te=new TextEncoder();let comics=[],artwork=new Map(),states=new Map(),desired=new Map(),dirty=new Set(),owner='',busy=false,stopped=false;
-async function site(url,body){const method=body?'POST':'GET',t=Date.now();logActivity(`${method} ${url} started`);let response;try{response=await limited(()=>quotaFetch(url,{credentials:'same-origin',cache:'no-store',...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})}),message=>{logActivity(message,'site-quota');if(busy)status(message);},{stage:'Open Reader '+method,retryServer:!body,stopped:()=>busy&&stopped});}catch(e){logActivity(`${method} ${url} failed: ${e.name}`);throw e;}logActivity(`${method} ${url} → HTTP ${response.status} (${((Date.now()-t)/1000).toFixed(1)}s)`);if(!response.ok){let detail;try{detail=(await response.json()).error}catch{}throw Error(detail||'Open Reader HTTP '+response.status);}return response.json();}
+// Only credential acquisition may be retried after an ambiguous POST failure.
+// A token is short-lived and repository-scoped; minting it again does not
+// replay a Git push, catalog repair, or state mutation. Each attempt goes
+// through the same persisted shared quota gate, including Retry-After waits.
+function retryableScopedAuthorization(e){
+ const message=String(e?.message||e||'');
+ if(Number(e?.status)===429||resourceError(Number(e?.status),message)||dailyQuota(message))return false;
+ if(/not configured|not initialized|permission denied|not installed|access denied|forbidden|not found|identity mismatch|repository size unavailable|different repository identity|invalid (?:installation token|override|archive|authorization|repository)|not in (?:published|verified)|did not confirm|refusing|unexpected|check GitHub App installation access/i.test(message)&&!/lookup HTTP (?:408|425|500|502|503|504|520|521|522|523|524)\b/i.test(message))return false;
+ return retryableAuditError(e);
+}
+async function site(url,body){
+ const method=body?'POST':'GET',isToken=method==='POST'&&url==='/api/encrypt/token',shouldStop=()=>busy&&stopped;
+ const report=message=>{logActivity(message,'site-quota');if(busy)status(message);};
+ const request=async()=>{
+  if(shouldStop())throw Error('Stopped');
+  const t=Date.now();logActivity(`${method} ${url} started`);
+  try{
+   const response=await limited(()=>{if(shouldStop())throw Error('Stopped');return quotaFetch(url,{credentials:'same-origin',cache:'no-store',...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});},report,{stage:'Open Reader '+method,retryServer:!body,stopped:shouldStop});
+   logActivity(`${method} ${url} → HTTP ${response.status} (${((Date.now()-t)/1000).toFixed(1)}s)`);
+   if(shouldStop())throw Error('Stopped');return response;
+  }catch(e){logActivity(`${method} ${url} failed: ${e.name}`);throw e;}
+ };
+ const response=isToken?await retryAuthorization(request,{pause:ms=>new Promise(r=>setTimeout(r,ms)),report,stopped:shouldStop,attempts:6,retryable:retryableScopedAuthorization}):await request();
+ if(!response.ok){let detail;try{detail=(await response.json()).error}catch{}throw Error(detail||'Open Reader HTTP '+response.status);}
+ return response.json();
+}
 // One in-page progress surface; no notifications per countdown tick. Log
 // event boundaries, not repeated heartbeat text. Never log tokens or bodies.
 const activity=[],activityLast=new Map(),activityLimit=20000;let activityDropped=0,activityPaint=0,paintedCount=0,paintedDropped=-1;
