@@ -106,7 +106,7 @@ def main():
         with native.exclusive(state/'job.lock'):
             ledger=native.Ledger(state/'state.sqlite')
             try:
-                native.execute(job,ledger,state,site=BrowserSite(bridge),before_comic=lambda slug: prepare(bridge,ledger,job,slug),before_repo=lambda repo:import_capacity(bridge,ledger,job['owner'],repo),plan_fn=browser_plan)
+                native.execute(job,ledger,state,site=BrowserSite(bridge),before_comic=lambda slug: prepare(bridge,ledger,job,slug),before_repo=lambda repo:import_capacity(bridge,ledger,job['owner'],repo),plan_fn=browser_plan,before_shared=lambda slug,files: bridge.rpc(operation='shared-consent',slug=slug,count=len(files)).get('authorized') is True)
             finally:
                 deadline=ledger.db.execute("SELECT until FROM pauses WHERE provider='github'").fetchone()
                 if deadline:bridge.send({'type':'cooldown','until':int(deadline[0]*1000)})

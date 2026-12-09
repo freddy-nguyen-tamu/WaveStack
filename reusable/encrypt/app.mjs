@@ -288,9 +288,10 @@ async function nativeSave(){
  if(busy)return;
  const selected=comics.filter(c=>dirty.has(c.slug));if(!selected.length)return;
  if(!globalThis.chrome?.runtime?.connect)throw Error('Install/enable the Open Reader Encrypt Git Companion extension, then reload this page. Save never falls back to individual REST blob transfers.');
- if(!confirm('Save selected comics using local Git packfiles? Dedicated archive branches will be replaced by single snapshots. Older commit history becomes unreachable; GitHub controls physical garbage collection. Continue only for archives you are authorized to modify.'))return;
+ // The explicit Save click authorizes this job's selected comics only.
+ // Keep all destructive-operation safeguards in the native companion; no modal prompts.
  busy=true;stopped=false;persistNativeQueue();render();progress.hidden=false;progress.removeAttribute('value');$('#audit-results').hidden=true;$('#current-work').hidden=true;currentWork=null;
- const slugs=new Set(selected.map(c=>c.slug));let receiptSlug='',receiptRows=[],planSlug='',planRows=[],planFingerprint='',settled=false,port;const totals=new Map(),checkpoints=new Map();
+ const slugs=new Set(selected.map(c=>c.slug));let receiptSlug='',receiptRows=[],planSlug='',planRows=[],planFingerprint='',settled=false,port;const totals=new Map(),checkpoints=new Map(),sharedApproved=new Set();
  try{
   const quota=await nativeQuotaSnapshot();
   const job={version:1,id:crypto.randomUUID(),mode:'save',authorized:true,origin:location.origin,owner,jobs:selected.map(c=>({slug:c.slug,desired:!!desired.get(c.slug)})),quota};
@@ -310,8 +311,18 @@ async function nativeSave(){
     try{
      let result;
      if(message.operation==='catalog'){const c=selected.find(c=>c.slug===message.slug);if(!c)throw Error('Unexpected comic');await verifyImportCatalog(c);result={ok:true};}
-     else if(message.operation==='plan'){const c=selected.find(c=>c.slug===message.slug);if(!c||message.write!==true||!Number.isSafeInteger(message.offset)||message.offset<0)throw Error('Unexpected catalog plan request');if(message.offset===0){planRows=await plan(c,true);planFingerprint=await digest(te.encode(JSON.stringify(planRows)));planSlug=c.slug;}if(planSlug!==c.slug||message.offset>planRows.length)throw Error('Unexpected catalog offset');const rows=planRows.slice(message.offset,message.offset+1000);result={rows,fingerprint:planFingerprint,more:message.offset+rows.length<planRows.length};}
-     else if(message.operation==='capacity'){const repo=message.repo;if(typeof repo!=='string'||![...slugs].some(slug=>repo.startsWith(slug+'-vol-')&&/^\d{3,16}$/.test(repo.slice(slug.length+5))))throw Error('Unexpected capacity request');result=await metadataCache(owner+':snapshot-capacity-v1').get(repo)||null;}
+     else if(message.operation==='plan'){const c=selected.find(c=>c.slug===message.slug);if(!c||message.write!==true||!Number.isSafeInteger(message.offset)||message.offset<0)throw Error('Unexpected catalog plan request');if(message.offset===0){sharedApproved.clear();planSlug='';planRows=await plan(c,true);planFingerprint=await digest(te.encode(JSON.stringify(planRows)));planSlug=c.slug;}if(planSlug!==c.slug||message.offset>planRows.length)throw Error('Unexpected catalog offset');const rows=planRows.slice(message.offset,message.offset+1000);result={rows,fingerprint:planFingerprint,more:message.offset+rows.length<planRows.length};}
+     else if(message.operation==='shared-consent'){
+      const c=selected.find(c=>c.slug===message.slug);const count=planRows.filter(r=>r.repo==='open-reader').length;
+      if(!c||planSlug!==c.slug||count<1||count!==message.count)throw Error('Unexpected shared history scope');
+      if(stopped)throw Error('Stopped');
+      // The selected comic and its exact normalized catalog bound the approval.
+      // The host retains its path validation, reference, signature and quota checks.
+      sharedApproved.add(c.slug);
+      logActivity(`${c.slug}: Save authorized ${count} shared image paths; preserving unrelated history`);
+      result={authorized:true};
+     }
+     else if(message.operation==='capacity'){const repo=message.repo;if(typeof repo!=='string'||!(repo==='open-reader'&&!stopped&&sharedApproved.has(planSlug)||[...slugs].some(slug=>repo.startsWith(slug+'-vol-')&&/^\d{3,16}$/.test(repo.slice(slug.length+5)))))throw Error('Unexpected capacity request');result=await metadataCache(owner+':snapshot-capacity-v1').get(repo)||null;}
      else if(message.operation==='receipts'){
       if(!slugs.has(message.slug)||!Number.isSafeInteger(message.offset)||message.offset<0)throw Error('Unexpected receipt request');
       if(receiptSlug!==message.slug){receiptRows=await nativeFileReceipts([{slug:message.slug}]).catch(()=>[]);receiptSlug=message.slug;}
@@ -319,7 +330,7 @@ async function nativeSave(){
      }else{
       const path=message.path,data=message.data;
       if(typeof path!=='string'||!/^\/api\/encrypt\/(?:config|state|token|(?:manifest|overrides|manual-plan)\/[a-z0-9-]+)$/.test(path))throw Error('Unapproved companion request');
-      if(data!==null){if(!['/api/encrypt/token','/api/encrypt/state'].includes(path)||!slugs.has(data?.slug))throw Error('Unapproved companion write');}
+      if(data!==null){if(!['/api/encrypt/token','/api/encrypt/state'].includes(path)||!slugs.has(data?.slug)||path==='/api/encrypt/token'&&data.repo==='open-reader'&&data.write===true&&(stopped||planSlug!==data.slug||!sharedApproved.has(data.slug)))throw Error('Unapproved companion write');}
       else if(!['/api/encrypt/config','/api/encrypt/state'].includes(path)&&!slugs.has(path.split('/').pop()))throw Error('Unapproved companion read');
       result=await site(path,data??undefined);
       if(path==='/api/encrypt/state'&&data){states.set(data.slug,{...data,desired:data.desired?1:0});if(data.status==='verified'){dirty.delete(data.slug);persistNativeQueue();}render();}
@@ -329,7 +340,7 @@ async function nativeSave(){
    }).catch(e=>finish(false,e.message));});
    port.postMessage({type:'start',job});
   });
-  status('All selected work verified.','Native Git batch transfers and single snapshots completed.');logActivity('Native Git Save completed');
+  status('All selected work verified.','Native Git batch transfers and history cleanup completed.');logActivity('Native Git Save completed');
  }catch(e){status('Save paused or failed.',e.message);logActivity('Native Save stopped: '+e.message);}
  finally{nativePort=null;if(port)try{port.disconnect();}catch{};busy=false;persistNativeQueue();render();}
 }

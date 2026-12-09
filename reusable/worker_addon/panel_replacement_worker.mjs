@@ -597,7 +597,8 @@ async function addOverride(env,slug,chapter,index,bytes,mime){
     content}});
   if(sent.status===422){
     const existed=await githubFile(env,'open-reader',path);
-    if(existed.status!==200 || await shaHex(existed.body)!==sha)throw new Error('Existing replacement file conflicts');
+    if(existed.status!==200)throw new Error('Existing replacement file conflicts');
+    try{await restoreStorage(existed.body,sha);}catch{throw new Error('Existing replacement file conflicts');}
   }else if(sent.status!==201)throw new Error('GitHub refused replacement image: HTTP '+sent.status);
   const key=overrideKey(slug,chapter,index);
   for(let attempt=0;attempt<4;attempt++){
@@ -632,8 +633,9 @@ async function uploadGithubImage(req,env,slug,chapter,index){
     // layer as a reader request. An index commit alone is not proof that the
     // browser can retrieve the image. Never report false success.
     const checked=await githubFile(env,'open-reader',record.path);
-    if(checked.status!==200 || guessMime(checked.body)!==mime ||
-       await shaHex(checked.body)!==record.sha)
+    let verifiedBytes=null;
+    if(checked.status===200)try{verifiedBytes=await restoreStorage(checked.body,record.sha);}catch{}
+    if(!verifiedBytes || guessMime(verifiedBytes)!==mime)
       return error('Replacement stored but read-back verification failed; do not treat this panel as repaired',502);
     const effective=await readCurrent(req,env,slug,chapter,index,loc);
     if(effective.sha!==record.sha || effective.src?.path!==record.path)

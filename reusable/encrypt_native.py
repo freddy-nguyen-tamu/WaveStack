@@ -14,6 +14,8 @@ import re
 import shutil
 import sqlite3
 import stat
+import struct
+import threading
 import subprocess
 import sys
 import tempfile
@@ -244,8 +246,8 @@ def volume_fingerprint(rows):
 
 
 def check_cache_path(state,owner,repo):
-    if not OWNER.fullmatch(owner) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,159}-vol-[0-9]{3,16}',repo):
-        raise ValueError('Refusing cleanup outside a dedicated Encrypt cache')
+    if not OWNER.fullmatch(owner) or not (repo=='open-reader' or re.fullmatch(r'[a-z0-9][a-z0-9-]{0,159}-vol-[0-9]{3,16}',repo)):
+        raise ValueError('Refusing cleanup outside an Encrypt cache')
     cache=state/'repos'/owner.lower()/repo
     # Never traverse a redirected cache or remove an unrelated working tree.
     for path in (state,state/'repos',cache.parent,cache):
@@ -407,6 +409,7 @@ def plan(site,slug,write):
 class NativeRepo:
     def __init__(self,cache,owner,repo,ledger,remote,auth=None,git=None,push_bytes=PUSH_BYTES,reported_bytes=None):
         self.cache=cache; self.owner=owner;self.repo=repo;self.ledger=ledger;self.remote=remote;self.auth=auth;self.git=git or git_executable();self.push_bytes=min(push_bytes,PUSH_BYTES);self.reported_bytes=reported_bytes
+        self.shared_paths=None
         self.env=clean_env();self.env.update(GIT_AUTHOR_NAME=owner,GIT_AUTHOR_EMAIL=owner+'@users.noreply.github.com',GIT_COMMITTER_NAME=owner,GIT_COMMITTER_EMAIL=owner+'@users.noreply.github.com')
         self.cache.mkdir(parents=True,exist_ok=True)
         # Repair the administrative files if an earlier cleanup was interrupted.
@@ -522,18 +525,28 @@ class NativeRepo:
         if set(refs)!={ref}:return False
         head=refs[ref]
         note(f'{self.repo}: checking previous receipts against remote tree (metadata only)')
-        p=self.run('fetch','--depth=1','--filter=blob:none','--no-tags',self.remote,ref,remote=True,check=False)
+        # Shared history needs all commits/trees to prove the scoped scrub,
+        # but never needs image blobs when receipts match.
+        depth=() if self.shared_paths is not None else ('--depth=1',)
+        # Named remote is required for Git's promisor registration, notably
+        # when the transport is a local path (tests) rather than a URL.
+        self.output('config','remote.archive-probe.url',self.remote)
+        p=self.run('fetch',*depth,'--filter=blob:none','--no-tags','archive-probe',ref,remote=True,check=False)
         if p.returncode or b'filtering not recognized' in p.stderr.lower():return False
         if self.output('rev-parse','FETCH_HEAD').decode().strip()!=head:return False
         header=self.output('cat-file','commit',head).split(b'\n\n',1)[0]
-        if any(line.startswith(b'parent ') for line in header.splitlines()):return False
+        if self.shared_paths is None and any(line.startswith(b'parent ') for line in header.splitlines()):return False
         raw=self.output('ls-tree','-r','-z',head);seen={}
         for entry in raw.split(b'\0'):
             if not entry:continue
             meta,path=entry.split(b'\t',1);mode,kind,oid=meta.decode().split();path=path.decode('utf-8')
-            if kind!='blob' or mode not in ('100644','100755') or path in seen:return False
+            if path in seen:return False
+            if kind!='blob' or mode not in ('100644','100755'):
+                if self.shared_paths is None or path in expected:return False
+                continue
             seen[path]=oid
         if any(seen.get(path)!=oid for path,oid in expected.items()):return False
+        if self.shared_paths is not None and self.shared_history_contains(head,self.shared_paths):return False
         if self.refs()!=refs:return False
         self.branch=ref;self.head=head;self.current_refs=refs
         return True
@@ -612,13 +625,273 @@ class NativeRepo:
         if actual!=[x[2] for x in prepared]:raise RuntimeError('Local Git batch hash mismatch')
     def require_snapshot_scope(self):
         # Never discard unrelated source-code history or delete other refs.
-        if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,159}-vol-[0-9]{3,16}',self.repo):
+        if not (self.repo=='open-reader' and self.shared_paths) and not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,159}-vol-[0-9]{3,16}',self.repo):
             raise RuntimeError('Shared/non-volume repository: refusing automatic history rewrite; use a dedicated archive volume')
         if self.current_refs!={self.branch:self.head} or self.refs()!=self.current_refs:
             raise RuntimeError('Remote refs changed or extra refs exist; refusing history rewrite')
     def has_history(self):
+        if self.shared_paths is not None:
+            return self.shared_history_contains(self.head,self.shared_paths)
         header=self.output('cat-file','commit',self.head).split(b'\n\n',1)[0]
         return any(line.startswith(b'parent ') for line in header.splitlines())
+    def authorize_shared(self,slug,rows):
+        # Only an explicit, catalog-scoped browser approval may enable this.
+        if self.repo!='open-reader' or not rows or validate_plan(slug,rows)!=rows or any(r['repo']!=self.repo for r in rows):
+            raise RuntimeError('Invalid shared archive scope')
+        self.shared_paths=frozenset(r['path'] for r in rows)
+
+    def tree_entries(self,tree):
+        """Read one tree level, preserving byte paths and explicit empty trees."""
+        entries={}
+        for line in self.output('ls-tree','-z',tree).split(b'\0'):
+            if not line:continue
+            meta,path=line.split(b'\t',1)
+            if path in entries:raise RuntimeError('Duplicate historical tree path')
+            entries[path]=meta
+        return entries
+
+    @staticmethod
+    def shared_trie(paths):
+        trie={}
+        for path in paths:
+            node=trie
+            parts=path.encode('utf-8').split(b'/')
+            for part in parts[:-1]:
+                node=node.setdefault(part,{})
+                if not isinstance(node,dict):raise RuntimeError('Conflicting shared path scope')
+            if parts[-1] in node:raise RuntimeError('Conflicting shared path scope')
+            node[parts[-1]]=None
+        return trie
+
+    def shared_history_contains(self,head,paths):
+        trie=self.shared_trie(paths)
+        memo={}
+        def contains(tree,node,prefix):
+            key=(tree,prefix)
+            if key in memo:return memo[key]
+            found=False
+            for name,meta in self.tree_entries(tree).items():
+                if name not in node:continue
+                _,kind,oid=meta.split(b' ')
+                child=node[name]
+                if child is None:
+                    # A historical directory at this path is not the selected file.
+                    if kind!=b'tree':found=True;break
+                elif kind==b'tree' and contains(oid.decode(),child,prefix+name+b'/'):
+                    found=True;break
+            memo[key]=found
+            return found
+        for line in self.output('log','--format=%H %T','--no-show-signature',head).splitlines():
+            stop_check()
+            oid,tree=line.decode().split()
+            if not SHA.fullmatch(oid) or not SHA.fullmatch(tree):raise RuntimeError('Invalid shared history inventory')
+            if oid!=head and contains(tree,trie,b''):return True
+        return False
+
+    def rewrite_shared(self,items):
+        """Rebuild ONLY selected paths; retain all unrelated trees and parent edges.
+
+        Historical copies at exact paths are removed, never substituted with
+        new content. The head retains the current paths and modes. Rewritten
+        commits retain original metadata/message and parent order. Signatures
+        covering changed commits cannot remain valid. Remove only those
+        signature headers, and merge tags whose signed target parent changed.
+        Unchanged commits and unaffected merge tags remain byte-identical.
+        """
+        old=self.head
+        paths={path for path,_,_ in items} if items else set(self.shared_paths)
+        if not paths or not paths.issubset(self.shared_paths):raise RuntimeError('Unapproved shared image path')
+        trie=self.shared_trie(paths)
+        replacements={path.encode('utf-8'):f'{mode} blob {oid}'.encode() for path,mode,oid in items}
+        # Tree-level rewriting avoids checking out files and retains unrelated
+        # directory/tree objects byte-for-byte, including explicit empty trees.
+        memo={}
+        applied=set()
+        def edit(tree,node,prefix,live=False):
+            key=(tree,prefix,live)
+            if key in memo:return memo[key]
+            previous=self.tree_entries(tree)
+            expected=previous.copy()
+            for name,child in node.items():
+                if name not in previous:continue
+                meta=previous[name];mode,kind,oid=meta.split(b' ')
+                path=prefix+name
+                if child is None:
+                    if live:
+                        if path in replacements:
+                            if kind!=b'blob' or mode not in (b'100644',b'100755'):raise RuntimeError('Non-regular shared head path')
+                            expected[name]=replacements[path];applied.add(path)
+                    elif kind!=b'tree':expected.pop(name)
+                elif kind==b'tree':
+                    rewritten=edit(oid.decode(),child,path+b'/',live)
+                    if rewritten!=oid.decode():
+                        # An affected directory that becomes empty is removed;
+                        # pre-existing unrelated empty trees remain untouched.
+                        if rewritten is None:expected.pop(name)
+                        else:expected[name]=mode+b' tree '+rewritten.encode()
+            if previous==expected:result=tree
+            elif not expected and prefix and not live:result=None
+            else:
+                data=b''.join(meta+b'\t'+name+b'\0' for name,meta in expected.items())
+                result=self.output('mktree','-z',data=data).decode().strip()
+                if not SHA.fullmatch(result) or self.tree_entries(result)!=expected:raise RuntimeError('Shared tree integrity mismatch')
+            memo[key]=result
+            return result
+        ids=self.output('rev-list','--topo-order','--reverse',old).decode().splitlines()
+        if not ids or ids[-1]!=old or len(ids)!=len(set(ids)):raise RuntimeError('Incomplete shared commit inventory')
+        mapping={}
+        unsigned_commits=removed_signatures=removed_merge_tags=0
+        for i,oid in enumerate(ids):
+            stop_check()
+            if not SHA.fullmatch(oid):raise RuntimeError('Invalid historical commit')
+            raw=self.output('cat-file','commit',oid)
+            header,sep,body=raw.partition(b'\n\n')
+            if not sep:raise RuntimeError('Invalid historical commit header')
+            lines=header.split(b'\n')
+            if not lines or not lines[0].startswith(b'tree '):raise RuntimeError('Invalid historical tree')
+            parents=[line[7:].decode() for line in lines if line.startswith(b'parent ')]
+            if any(parent not in mapping for parent in parents):raise RuntimeError('Incomplete historical parent inventory')
+            original=lines[0][5:].decode()
+            if not SHA.fullmatch(original):raise RuntimeError('Invalid historical tree identity')
+            tree=edit(original,trie,b'',oid==old)
+            if not tree:raise RuntimeError('Missing shared root tree')
+            updated=[b'tree '+tree.encode()]+[b'parent '+mapping[line[7:].decode()].encode() if line.startswith(b'parent ') else line for line in lines[1:]]
+            new_header=b'\n'.join(updated)
+            if new_header==header:mapping[oid]=oid
+            else:
+                # Git commit signatures cover the exact unsigned commit bytes,
+                # including tree and parent IDs. Never copy stale signatures
+                # onto a changed commit or fabricate a replacement signature.
+                # Parse entire header blocks, including folded continuation
+                # lines, so no orphaned signature data enters the new header.
+                blocks=[]
+                for line in updated:
+                    if line.startswith(b' '):
+                        if not blocks:raise RuntimeError('Malformed historical commit continuation')
+                        blocks[-1].append(line)
+                    else:blocks.append([line])
+                retained=[]
+                stripped=0
+                for block in blocks:
+                    field,_,value=block[0].partition(b' ')
+                    if field in (b'gpgsig',b'gpgsig-sha256'):
+                        stripped+=1
+                        continue
+                    if field==b'mergetag':
+                        # Embedded annotated tag signatures cover the tagged
+                        # object, not the containing merge commit. Preserve a
+                        # tag only when its original parent target survives.
+                        if not value.startswith(b'object '):
+                            raise RuntimeError('Malformed historical merge tag')
+                        tagged=value[7:].decode('ascii')
+                        if not SHA.fullmatch(tagged) or tagged not in parents:
+                            raise RuntimeError('Historical merge tag does not identify a merge parent')
+                        if mapping[tagged]!=tagged:
+                            removed_merge_tags+=1
+                            continue
+                    retained.extend(block)
+                if stripped:
+                    unsigned_commits+=1
+                    removed_signatures+=stripped
+                new_header=b'\n'.join(retained)
+                new=self.output('hash-object','-t','commit','-w','--stdin',data=new_header+sep+body).decode().strip()
+                if not SHA.fullmatch(new) or self.output('cat-file','commit',new)!=new_header+sep+body:raise RuntimeError('Shared commit integrity mismatch')
+                mapping[oid]=new
+            if (i+1)%100==0:note(f'{self.repo}: preserved unrelated history in {i+1}/{len(ids)} commits')
+        head=mapping[old]
+        if applied!=set(replacements):raise RuntimeError('Some selected shared head files were not replaced')
+        if self.shared_history_contains(head,paths):raise RuntimeError('Selected image path remains in shared historical commits')
+        if int(self.output('rev-list','--count',head))!=len(ids):raise RuntimeError('Shared commit topology changed unexpectedly')
+        if removed_signatures or removed_merge_tags:
+            note(f'{self.repo}: prepared shared rewrite: {unsigned_commits} rewritten signed commits become unsigned ({removed_signatures} signature headers removed); {removed_merge_tags} invalidated merge tags removed. Unchanged signatures retained; no replacement signatures created.')
+        return head
+
+    @staticmethod
+    def transfer_bound(objects):
+        return 64+sum(n+128+n//1000 for n in objects.values())
+
+    def measure_shared_pack(self,old,commit,expected_count):
+        """Count a real native Git pack without saving another large file.
+
+        Use non-thin packs and the larger REF_DELTA representation for the
+        preflight. The actual send-pack can use OFS_DELTA. The independent
+        raw-object bound remains mandatory; this is an additional validation,
+        not a replacement for the configured push ceiling.
+        """
+        stop_check()
+        note(f'{self.repo}: measuring bitmap-optimized Git pack locally')
+        args=[self.git,'pack-objects','--stdout','--revs','--use-bitmap-index','-q']
+        count=[0];header=bytearray();errors=[]
+        with tempfile.TemporaryFile() as revisions,tempfile.TemporaryFile() as stderr:
+            revisions.write(('^'+old+'\n'+commit+'\n').encode());revisions.seek(0)
+            proc=subprocess.Popen(args,cwd=self.cache,env=self.env,stdin=revisions,stdout=subprocess.PIPE,stderr=stderr)
+            def drain():
+                try:
+                    with proc.stdout as stream:
+                        while True:
+                            chunk=stream.read(1024*1024)
+                            if not chunk:break
+                            if len(header)<12:header.extend(chunk[:12-len(header)])
+                            count[0]+=len(chunk)
+                            if count[0]>self.push_bytes:break
+                except BaseException as exc:errors.append(exc)
+            reader=threading.Thread(target=drain,daemon=True);reader.start()
+            start=time.monotonic();last=start
+            try:
+                while reader.is_alive() or proc.poll() is None:
+                    stop_check();now=time.monotonic()
+                    if count[0]>self.push_bytes:raise OverflowError('Shared history rewrite pack exceeds configured push budget; no push performed')
+                    if now-start>=1800:raise RuntimeError('Shared pack preflight timed out; no push performed')
+                    if now-last>=5:
+                        note(f'{self.repo}: local pack preflight · {count[0]/MIB:.1f} MiB measured · {int(now-start)}s elapsed');last=now
+                    reader.join(.15)
+                if count[0]>self.push_bytes:raise OverflowError('Shared history rewrite pack exceeds configured push budget; no push performed')
+                if errors or proc.returncode or len(header)!=12 or header[:4]!=b'PACK' or struct.unpack('>I',header[4:8])[0] not in (2,3) or struct.unpack('>I',header[8:12])[0]!=expected_count:
+                    raise RuntimeError('Bitmap pack inventory could not be verified; no push performed')
+            finally:
+                if proc.poll() is None:proc.kill();proc.wait()
+                reader.join()
+        note(f'{self.repo}: verified native pack preflight · {count[0]/MIB:.2f} MiB · {expected_count} objects (limit {self.push_bytes/MIB:.2f} MiB)')
+        return count[0]
+
+    def optimize_shared_transfer(self,old,commit,objects,previous_count):
+        """Avoid resending old reachable objects across divergent histories.
+
+        A normal negative revision walk can conservatively retain old blobs
+        when no commits are shared. A reachability bitmap performs an exact
+        set subtraction. Build it only in the disposable local Git cache.
+        Verify the selected inventory independently before trusting it.
+        """
+        known=set(self.output('rev-list','--objects','--no-object-names',old).decode().splitlines())
+        expected=set(objects)-known
+        if not expected or not all(SHA.fullmatch(oid) for oid in known):raise RuntimeError('Incomplete old shared history inventory')
+        for key,value in (('pack.useBitmaps','true'),('push.useBitmaps','true'),('push.negotiate','false'),('pack.useBitmapBoundaryTraversal','false'),('pack.allowPackReuse','false'),('pack.threads','1')):
+            self.output('config',key,value)
+        def bitmap_matches():
+            p=self.run('rev-list','--objects','--no-object-names','--use-bitmap-index',commit,'^'+old,check=False)
+            return not p.returncode and set(p.stdout.decode().splitlines())==expected
+        if not bitmap_matches():
+            note(f'{self.repo}: building local reachability bitmap to avoid redundant historical objects')
+            # A fetched pack usually already contains the complete old graph.
+            # Multi-pack-index adds only metadata rather than another pack.
+            self.visible_git(('multi-pack-index','write','--bitmap'),None,False,1800)
+            if not bitmap_matches():
+                stop_check()
+                # Older Git or loose-object caches may need an ordinary bitmap
+                # repack. Do NOT delete existing packs: prepared objects from
+                # a failed earlier batch might still be needed for recovery.
+                p=self.visible_git(('repack','-a','-b'),None,False,1800)
+                if p.returncode:raise RuntimeError('Unable to build local reachability bitmap; no push performed')
+                if not bitmap_matches():
+                    self.visible_git(('multi-pack-index','write','--bitmap'),None,False,1800)
+                if not bitmap_matches():raise RuntimeError('Exact bitmap inventory unavailable; no push performed')
+        transfer={oid:objects[oid] for oid in expected}
+        bound=self.transfer_bound(transfer)
+        note(f'{self.repo}: optimized shared pack inventory · {previous_count} → {len(transfer)} objects · conservative bound {bound/MIB:.2f} MiB')
+        if bound>self.push_bytes:raise OverflowError('Shared history rewrite pack exceeds configured push budget; no push performed')
+        self.measure_shared_pack(old,commit,len(transfer))
+        return bound
+
     def publish(self,items):
         # Same snapshot strategy as repository_maintenance: exactly one
         # reachable commit per dedicated archive volume after every push.
@@ -630,17 +903,21 @@ class NativeRepo:
             if path not in expected_tree:raise RuntimeError('Unexpected new archive path')
             previous=expected_tree[path]
             expected_tree[path]=(mode,'blob',oid,previous[3])
-        self.output('read-tree',self.head)
-        records=b''.join(f'{mode} {oid}\t{path}'.encode()+b'\0' for path,mode,oid in items)
-        self.output('update-index','-z','--index-info',data=records)
-        tree=self.output('write-tree').decode().strip()
-        commit=self.output('commit-tree',tree,'-m','Update verified private archive snapshot').decode().strip()
-        if not SHA.fullmatch(commit):raise RuntimeError('Invalid local commit')
+        if self.shared_paths is not None:
+            commit=self.rewrite_shared(items)
+            if commit==old:return
+        else:
+            self.output('read-tree',self.head)
+            records=b''.join(f'{mode} {oid}\t{path}'.encode()+b'\0' for path,mode,oid in items)
+            self.output('update-index','-z','--index-info',data=records)
+            tree=self.output('write-tree').decode().strip()
+            commit=self.output('commit-tree',tree,'-m','Update verified private archive snapshot').decode().strip()
+            if not SHA.fullmatch(commit):raise RuntimeError('Invalid local commit')
+            if self.output('rev-list','--parents','-n','1',commit).decode().split()!=[commit]:raise RuntimeError('Snapshot has an unexpected parent')
         if self.tree(commit)!=expected_tree:raise RuntimeError('Snapshot changed an unexpected path or file size')
-        if self.output('rev-list','--parents','-n','1',commit).decode().split()!=[commit]:raise RuntimeError('Snapshot has an unexpected parent')
-        # A disconnected root may cause Git to send unchanged objects too.
-        # Bound the complete snapshot, including all trees and commit headers,
-        # rather than assuming negotiation will exclude existing blobs.
+        # Inventory all objects for storage capacity. Dedicated snapshots
+        # conservatively bound the full push; shared history uses its old tip
+        # as a verified negotiation boundary below.
         ids=self.output('rev-list','--objects','--no-object-names',commit)
         meta=self.output('cat-file','--batch-check=%(objectname) %(objectsize)',data=ids).splitlines()
         objects={}
@@ -649,9 +926,22 @@ class NativeRepo:
             if len(parts)!=2 or not SHA.fullmatch(parts[0]) or not parts[1].isdigit():raise RuntimeError('Incomplete push object inventory')
             objects[parts[0]]=int(parts[1])
         if set(objects)!={line.decode() for line in ids.splitlines()}:raise RuntimeError('Incomplete push object inventory')
-        # Conservative raw-size bound, rather than trusting compression ratios.
-        bound=64+sum(n+128+n//1000 for n in objects.values())
-        if bound>self.push_bytes:raise RuntimeError('Complete snapshot exceeds configured push budget; redistribute the archive before compaction. No push performed')
+        # Dedicated parentless roots retain the existing conservative full
+        # snapshot bound. The shared graph retains unrelated history; the
+        # advertised and lease-checked old tip proves which objects Git can
+        # omit from the negotiated push. Count all objects reachable from the
+        # proposed graph that are not reachable from that exact old tip.
+        transfer=objects
+        if self.shared_paths is not None:
+            needed={line.decode() for line in self.output('rev-list','--objects','--no-object-names',commit,'^'+old).splitlines()}
+            if not needed or not needed.issubset(objects):raise RuntimeError('Incomplete shared push inventory')
+            transfer={oid:objects[oid] for oid in needed}
+        bound=self.transfer_bound(transfer)
+        optimized=False
+        if bound>self.push_bytes:
+            if self.shared_paths is None:raise RuntimeError('Complete snapshot exceeds configured push budget; redistribute the archive before compaction. No push performed')
+            bound=self.optimize_shared_transfer(old,commit,objects,len(transfer))
+            optimized=True
         new_capacity=sum(n+128+n//1000 for oid,n in objects.items() if oid not in self.known_objects)
         if self.capacity_bytes+new_capacity>=REPO_BYTES:raise RuntimeError('Snapshot would exceed conservative repository capacity estimate; no push performed')
         expected={self.branch:commit}
@@ -663,7 +953,7 @@ class NativeRepo:
             if self.refs()!=self.current_refs:raise RuntimeError('Remote refs changed; retry without overwriting changes')
             note(f'{self.repo}: pushing {len(items)} changed files in one Git pack')
             try:
-                p=self.run('push','--force-with-lease='+self.branch+':'+old,self.remote,commit+':'+self.branch,remote=True,check=False)
+                p=self.run('push',*(('--no-thin',) if optimized else ()), '--force-with-lease='+self.branch+':'+old,self.remote,commit+':'+self.branch,remote=True,check=False)
                 err=p.stderr.decode(errors='replace')[-1400:]; failed=bool(p.returncode)
             except (subprocess.TimeoutExpired,OSError):
                 # Ambiguous write: reconcile but NEVER replay on uncertainty.
@@ -683,7 +973,7 @@ class NativeRepo:
                     self.output('update-ref','refs/remotes/archive/'+self.branch[len('refs/heads/'):],commit)
                     self.known_objects.update(objects);self.capacity_bytes+=new_capacity
                     self.ledger.success('git-push')
-                    note(f'{self.repo}: remote root snapshot verified {commit[:12]} (one reachable commit)');return
+                    note(f'{self.repo}: verified path-scoped shared history {commit[:12]} (unrelated history retained)' if self.shared_paths is not None else f'{self.repo}: remote root snapshot verified {commit[:12]} (one reachable commit)');return
                 if seen!=self.current_refs:raise RuntimeError('Remote ref conflict; lease-protected update stopped')
                 if failed and git_size_rejected(err):raise OverflowError('GitHub rejected pack size')
                 # An explicitly rejected rate-limited push can be retried
@@ -726,9 +1016,15 @@ class NativeRepo:
                 for row,mode,oid,file,source,size in pending:self.ledger.remember(self.owner,self.repo,row,target,source,oid,size)
                 def push_group(group):
                     try:self.publish([(row['path'],mode,oid) for row,mode,oid,*_ in group])
-                    except OverflowError:
-                        if len(group)==1:raise RuntimeError('Single-file pack rejected; provider limit requires manual resolution')
-                        mid=len(group)//2;push_group(group[:mid]);push_group(group[mid:])
+                    except OverflowError as exc:
+                        if len(group)==1:raise RuntimeError(str(exc) if self.shared_paths is not None else 'Single-file pack rejected; provider limit requires manual resolution') from exc
+                        # Split by measured file bytes, not merely item count.
+                        total=sum(item[-1] for item in group);prefix=0;mid=1
+                        for i,item in enumerate(group[:-1],1):
+                            prefix+=item[-1];mid=i
+                            if prefix*2>=total:break
+                        note(f'{self.repo}: splitting over-budget batch into {mid} and {len(group)-mid} files')
+                        push_group(group[:mid]);push_group(group[mid:])
                 push_group(pending);changed+=len(pending)
                 self.reachable.update(additions);self.reachable_bytes+=sum(additions.values())
                 for _,_,_,f,*_ in pending:f.unlink(missing_ok=True)
@@ -770,10 +1066,10 @@ class NativeRepo:
             # Previously converted archives may already contain duplicate
             # versions in older commits. Compact even on a no-op migration.
             if target is not None and self.has_history():
-                note(f'{self.repo}: compacting existing history without changing live files')
+                note(f'{self.repo}: scrubbing selected paths from older shared commits without changing live files' if self.shared_paths is not None else f'{self.repo}: compacting existing history without changing live files')
                 try:self.publish([])
-                except OverflowError as e:raise RuntimeError('Metadata-only snapshot exceeds push guard; no rewrite performed') from e
-            if target is not None and self.has_history():raise RuntimeError('Archive snapshot still has historical parents')
+                except OverflowError as e:raise RuntimeError(str(e) if self.shared_paths is not None else 'Metadata-only snapshot exceeds push guard; no rewrite performed') from e
+            if target is not None and self.has_history():raise RuntimeError('Selected image history remains reachable' if self.shared_paths is not None else 'Archive snapshot still has historical parents')
         # Verify unchanged/no-op results against the remote refs too. If a
         # concurrent writer modified the tree, do not mark the comic verified.
         if self.refs()!=self.current_refs:raise RuntimeError('Remote changed during verification')
@@ -795,7 +1091,7 @@ def checked_job(path):
     return job
 
 
-def execute(job,ledger,state,site=None,before_comic=lambda slug:None,before_repo=lambda repo:None,plan_fn=None):
+def execute(job,ledger,state,site=None,before_comic=lambda slug:None,before_repo=lambda repo:None,plan_fn=None,before_shared=lambda slug,files:False):
     ledger.import_browser(job);site=site or Site(job['origin'],ledger);owner=job['owner'];mode=job['mode'];plan_fn=plan_fn or plan
     if site.call('/api/encrypt/config').get('owner')!=owner:raise RuntimeError('Configured GitHub owner changed')
     blocked=[]
@@ -813,9 +1109,9 @@ def execute(job,ledger,state,site=None,before_comic=lambda slug:None,before_repo
         for row in rows:groups.setdefault(row['repo'],[]).append(row)
         encrypted=verified=0;shared_blocked=False
         for repo,files in sorted(groups.items(),key=lambda item:item[0]=='open-reader'):
-            if mode=='save' and repo=='open-reader':
+            if mode=='save' and repo=='open-reader' and not before_shared(slug,files):
                 shared_blocked=True;blocked.append(slug)
-                note(f'{slug}: shared open-reader archive objects require separate migration to dedicated volumes; shared history was not rewritten')
+                note(f'{slug}: shared image history rewrite not approved; shared paths remain pending')
                 continue
             before_repo(repo)
             # Cache scoped authorization in memory only; renew only near expiry.
@@ -835,7 +1131,9 @@ def execute(job,ledger,state,site=None,before_comic=lambda slug:None,before_repo
             had_cache=(cache/'HEAD').is_file()
             g=NativeRepo(cache,owner,repo,ledger,f'https://github.com/{owner}/{repo}.git',auth,reported_bytes=reported*1024 if reported is not None else None)
             if mode=='save':
+                if repo=='open-reader':g.authorize_shared(slug,files)
                 catalog=volume_fingerprint(files)
+                if repo=='open-reader':catalog='shared-path-v1:'+catalog
                 saved=ledger.snapshot(owner,repo,target,catalog)
                 match=bool(saved and saved[0]=='refs/heads/'+branch and SHA.fullmatch(saved[1]) and g.refs()=={saved[0]:saved[1]})
                 if not match and not had_cache:

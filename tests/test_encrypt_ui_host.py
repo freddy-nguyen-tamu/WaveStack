@@ -26,7 +26,7 @@ class NativeHostTest(unittest.TestCase):
         for name,raw in self.rows:(work/name).write_bytes(raw)
         git(work,'add','.');git(work,'commit','-m','current images');git(work,'push',str(self.remote),'main')
         (self.root/'.archiver_state').mkdir();(self.root/'.archiver_state/open_reader_registry.json').write_text(json.dumps({'worker_url':ORIGIN}))
-    def run_host(self,stop=False,origin=ORIGIN):
+    def run_host(self,stop=False,origin=ORIGIN,shared=False,approve=True):
         code="""from pathlib import Path
 import sys
 from reusable import encrypt_native as n, encrypt_ui_host as h
@@ -51,15 +51,17 @@ raise SystemExit(h.main())"""
                 op=m.get('operation');path=m.get('path');data=m.get('data')
                 if op=='receipts':result={'rows':[],'more':False}
                 elif op=='capacity':result=None
+                elif op=='shared-consent':
+                    self.assertTrue(shared);self.assertEqual(m['slug'],'sample');self.assertEqual(m['count'],len(self.rows));result={'authorized':approve}
                 elif op=='plan':
-                    rows=[{'repo':'sample-vol-001','path':name,'sha':hashlib.sha256(raw).hexdigest()} for name,raw in self.rows]
+                    rows=[{'repo':'open-reader' if shared else 'sample-vol-001','path':name,'sha':hashlib.sha256(raw).hexdigest()} for name,raw in self.rows]
                     result={'rows':rows[m['offset']:m['offset']+1000],'fingerprint':hashlib.sha256(json.dumps(rows,separators=(',',':')).encode()).hexdigest(),'more':False}
                 elif path=='/api/encrypt/config':result={'owner':'testowner'}
                 elif path=='/api/encrypt/manifest/sample':result={'chapters':[{'images':[{'github':{'repo':'sample-vol-001','path':name},'url':'/api/github-image/sample/'+name,'sha256':hashlib.sha256(raw).hexdigest()} for name,raw in self.rows]}]}
                 elif path=='/api/encrypt/overrides/sample':result={'files':[]}
                 elif path=='/api/encrypt/state':states.append(data);result={'ok':True}
                 elif path=='/api/encrypt/token':
-                    self.assertEqual(data,{'slug':'sample','repo':'sample-vol-001','write':True});result={'repo':'sample-vol-001','owner':'testowner','token':'fake-scoped-test-token','branch':'main','expires_at':'2099-01-01T00:00:00Z','repository_size_kib':10}
+                    repo='open-reader' if shared else 'sample-vol-001';self.assertEqual(data,{'slug':'sample','repo':repo,'write':True});result={'repo':repo,'owner':'testowner','token':'fake-scoped-test-token','branch':'main','expires_at':'2099-01-01T00:00:00Z','repository_size_kib':10}
                 else:self.fail('Unexpected RPC '+str(m))
                 write_message(p.stdin,{'type':'reply','id':m['id'],'ok':True,'result':result})
         finally:
@@ -83,6 +85,21 @@ raise SystemExit(h.main())"""
         m,_,code=self.run_host();self.assertEqual(code,0,m);self.assertFalse(cache.exists())
         self.assertTrue(any('metadata only' in x.get('text','') for x in m));self.assertFalse(any('fetching repository pack' in x.get('text','') or 'pushing ' in x.get('text','') for x in m))
         self.assertEqual(git(self.remote,'rev-parse','main'),head)
+
+    def test_shared_consent_over_actual_native_message_pipe(self):
+        work=self.root/'work';new=[]
+        for name,raw in self.rows:
+            path='overrides/sample/1/'+Path(name).name;dst=work/path;dst.parent.mkdir(parents=True,exist_ok=True);dst.write_bytes(b'old override');new.append((path,raw))
+        git(work,'add','.');git(work,'commit','-m','old overrides')
+        for path,raw in new:(work/path).write_bytes(raw)
+        git(work,'add','.');git(work,'commit','-m','current overrides');git(work,'push',str(self.remote),'main');self.rows=new
+        original=git(self.remote,'rev-parse','main');count=git(self.remote,'rev-list','--count','main')
+        m,states,code=self.run_host(shared=True,approve=False);self.assertNotEqual(code,0);self.assertEqual(states[-1]['status'],'pending');self.assertEqual(git(self.remote,'rev-parse','main'),original);self.assertFalse(any(x.get('path')=='/api/encrypt/token' for x in m))
+        m,states,code=self.run_host(shared=True);self.assertEqual(code,0,m);self.assertEqual(states[-1]['status'],'verified');self.assertEqual(git(self.remote,'rev-list','--count','main'),count)
+        self.assertTrue(any('verified path-scoped shared history' in x.get('text','') for x in m))
+        for name,raw in self.rows:
+            encoded=git(self.remote,'show','main:'+name);self.assertNotEqual(encoded,raw);self.assertEqual(restore_storage(encoded,hashlib.sha256(raw).hexdigest()),raw)
+        self.assertFalse((self.root/'.archiver_state/encrypt_native/repos/testowner/open-reader').exists())
 
     def test_resume_after_partial_cleanup(self):
         m,_,code=self.run_host();self.assertEqual(code,0,m)
