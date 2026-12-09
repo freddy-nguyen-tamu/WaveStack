@@ -58,7 +58,8 @@ export async function encryptionRoute(req,env,deps){
    const r=await deps.githubGuardFetch(`https://api.github.com/repos/${owner}/${repo}`,{headers:{Authorization:'Bearer '+t.token,Accept:'application/vnd.github+json','User-Agent':'open-reader-encrypt'}});
    if(!r.ok){const failure=await deps.githubFailure(r);const e=Error('GitHub repository authorization HTTP '+failure.status);e.githubFailure=failure;throw e;}
    const info=await r.json();if(info.private!==true||info.archived||info.disabled||info.id!==t.repositories[0].id||info.name!==repo||info.owner?.login?.toLowerCase()!==owner.toLowerCase()||!info.default_branch)throw Error('Refusing unexpected or non-private archive repository');
-   return json({owner,repo,branch:info.default_branch,token:t.token,expires_at:t.expires_at});
+   if(!Number.isSafeInteger(info.size)||info.size<0)throw Error('GitHub repository size unavailable');
+   return json({owner,repo,branch:info.default_branch,token:t.token,expires_at:t.expires_at,repository_size_kib:info.size});
   }
   const match=path.match(/^\/api\/encrypt\/(manifest|overrides|manual-plan)\/([a-z0-9-]+)$/);
   if(match&&req.method==='GET'){

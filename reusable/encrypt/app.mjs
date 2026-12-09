@@ -2,7 +2,7 @@ import {retryAuthorization,metadataCache,auditReadWaves} from './history.mjs';
 import {GitArchive,safePlan,nativePlan,auditRepository,repositorySnapshot,previouslyCleanSummary,auditTree,summarizeRepository,AUDIT_LIMITS,indexedTree,migrateBatchCheckpoint,receiptKey,receiptMatches,assertSnapshotArchive,sizeSaveBatch} from './git.mjs';
 import {digest} from './codec.mjs';
 import {sampleOrdered,readerSamples,snapshotEvidence,verifyReaderPage} from './diagnostics.mjs';
-import {quotaFetch,limited,FREE_QUOTA} from '../manual-direct-upload.js';
+import {quotaFetch,limited,FREE_QUOTA,mergeNativeGitCooldown} from '../manual-direct-upload.js';
 const $=s=>document.querySelector(s),grid=$('#grid'),save=$('#save'),verify=$('#verify'),cancel=$('#cancel'),audit=$('#audit'),progress=$('#progress');
 const visibleSelections=new Map();
 const te=new TextEncoder();let comics=[],artwork=new Map(),states=new Map(),desired=new Map(),dirty=new Set(),owner='',busy=false,stopped=false;
@@ -80,7 +80,7 @@ async function startupRead(url){
   return await response.json();
  })()]);}finally{clearTimeout(timer);}
 }
-async function init(){const [native,manual,configuration,stored]=await Promise.all([startupRead('/library.json'),startupRead('/api/manual-library'),startupRead('/api/encrypt/config'),startupRead('/api/encrypt/state')]);owner=configuration.owner;loadChanges();const merged=new Map((native.comics||[]).map(c=>[c.slug,c]));for(const c of manual.comics||[])if(!merged.has(c.slug))merged.set(c.slug,c);comics=[...merged.values()];for(const c of comics)if(c.storage_default===true)desired.set(c.slug,true);for(const s of stored.states||[]){states.set(s.slug,s);desired.set(s.slug,!!s.desired);if(s.status==='pending')dirty.add(s.slug);}render();status(`${comics.length} comics loaded.`,dirty.size?'Interrupted jobs can resume by pressing Save.':'');startupRead('/api/comic-artwork').then(x=>{artwork=new Map((x.covers||[]).map(c=>[c.slug,c.revision]));render();}).catch(()=>{});}
+async function init(){const [native,manual,configuration,stored]=await Promise.all([startupRead('/library.json'),startupRead('/api/manual-library'),startupRead('/api/encrypt/config'),startupRead('/api/encrypt/state')]);owner=configuration.owner;loadChanges();const merged=new Map((native.comics||[]).map(c=>[c.slug,c]));for(const c of manual.comics||[])if(!merged.has(c.slug))merged.set(c.slug,c);comics=[...merged.values()];for(const c of comics)if(c.storage_default===true)desired.set(c.slug,true);for(const s of stored.states||[]){states.set(s.slug,s);desired.set(s.slug,!!s.desired);if(s.status==='pending')dirty.add(s.slug);}restoreNativeQueue();render();status(`${comics.length} comics loaded.`,dirty.size?'Interrupted jobs can resume by pressing Save.':'');startupRead('/api/comic-artwork').then(x=>{artwork=new Map((x.covers||[]).map(c=>[c.slug,c.revision]));render();}).catch(()=>{});}
 async function verifyImportCatalog(c){
  if(!/^import-[a-f0-9]{32}$/.test(c.slug))return;
  const url='/api/manual-comics/'+c.slug+'/catalog-check';
@@ -234,8 +234,83 @@ async function run(mode){if(busy)return;const resumeOnly=mode==='resume',matches
   }
  }finally{logActivity(`${mode} finished · ${complete} completed · ${failures.length} errors${stopped?' · stopped':''}`);if(auditHeartbeat!==null)clearInterval(auditHeartbeat);busy=false;git.clearCredentials();render();const heading=stopped?'Stopped; verified commits retained.':failures.length?'Completed with errors.':warnings.length?'Save verified; history advisories remain.':'All selected work verified.';if(mode!=='audit')status(heading,`${complete} / ${total} source files verified.${failures.length?' '+failures.join(' | '):''}${warnings.length?' History advisories: '+warnings.join(' | '):''}`);else if($('#audit-results').hidden)status('Repository audit did not finish.',failures.join(' | '));}
 }
-async function start(mode){if(mode==='save'&&!navigator.locks)throw Error('Save requires browser Web Locks to prevent simultaneous archive updates; use a current Chrome or Edge browser');if(navigator.locks){await navigator.locks.request('open-reader-encrypt-migration',{ifAvailable:true},async lock=>{if(!lock){status('A migration is already running in another tab.');return;}await run(mode);});}else await run(mode);}
-$('#search').oninput=render;$('#check-all').onclick=checkAllComics;save.onclick=()=>start('save').catch(e=>status(e.message));verify.onclick=()=>start('verify').catch(e=>status(e.message));$('#verify-matches').onclick=()=>start('verify-matches').catch(e=>status(e.message));audit.onclick=()=>start('audit').catch(e=>status(e.message));$('#resume-audit').onclick=()=>start('resume').catch(e=>status(e.message));cancel.onclick=()=>{stopped=true;cancel.disabled=true;status('Stopping after current request…');};window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
+async function nativeQuotaSnapshot(){
+ if(typeof indexedDB==='undefined')throw Error('Browser quota storage is unavailable; cannot safely hand off this job.');
+ const db=await new Promise((resolve,reject)=>{const req=indexedDB.open('open-reader-provider-quota-v1',1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('state'))req.result.createObjectStore('state');};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);req.onblocked=()=>reject(Error('Quota storage is blocked'));});
+ try{return await new Promise((resolve,reject)=>{const tx=db.transaction('state','readonly'),req=tx.objectStore('state').get('github');req.onsuccess=()=>{const q=req.result||{};const fields=['until','workerUntil','d1Until','requests','writes','points','workerDay','workerRequests'];resolve(Object.fromEntries(fields.filter(k=>q[k]!==undefined).map(k=>[k,q[k]])));};req.onerror=()=>reject(req.error);tx.onabort=()=>reject(tx.error||Error('Quota snapshot failed'));});}finally{db.close();}
+}
+// Existing durable browser receipts are content-addressed, so they can be
+// transferred safely. Native Git checks every reused receipt against the
+// freshly fetched tree (original digest, target, object ID, length).
+async function nativeFileReceipts(selected){
+ const slugs=new Set(selected.map(c=>c.slug)),prefix=owner+':browser-file-receipts-v1:';
+ const db=await new Promise((resolve,reject)=>{const req=indexedDB.open('or-history-objects-v1',1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('repos'))req.result.createObjectStore('repos');};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);req.onblocked=()=>reject(Error('Receipt storage is blocked'));});
+ try{return await new Promise((resolve,reject)=>{const tx=db.transaction('repos','readonly'),store=tx.objectStore('repos'),out=[],req=store.openCursor(IDBKeyRange.bound(prefix,prefix+'\uffff'));
+  req.onsuccess=()=>{const cursor=req.result;if(!cursor)return;const key=String(cursor.key).slice(prefix.length),split=key.indexOf('/'),repo=key.slice(0,split),path=key.slice(split+1),r=cursor.value;
+   const slug=repo==='open-reader'?path.split('/')[1]:repo.replace(/-vol-\d{3,16}$/,'');
+   if(split>0&&slugs.has(slug)&&r?.version===1&&/^[a-f0-9]{64}$/.test(r.original)&&/^[a-f0-9]{40}$/.test(r.sha)&&typeof r.target==='boolean'&&Number.isSafeInteger(r.size)&&r.size>0)out.push({repo,path,original:r.original,sha:r.sha,target:r.target,size:r.size});
+   cursor.continue();};tx.oncomplete=()=>resolve(out);tx.onerror=tx.onabort=()=>reject(tx.error||Error('Receipt snapshot failed'));});}finally{db.close();}
+}
+
+
+const COMPANION_ID='lahgofpadmmgloeemobmikbohiohjbgd';
+let nativePort=null;
+function queueKey(){return 'or-native-save-queue-v1:'+owner;}
+function persistNativeQueue(){try{localStorage.setItem(queueKey(),JSON.stringify([...dirty].map(slug=>({slug,desired:!!desired.get(slug)}))));}catch{}}
+function restoreNativeQueue(){try{const queued=JSON.parse(localStorage.getItem(queueKey())||'[]');for(const x of queued){if(comics.some(c=>c.slug===x.slug)&&typeof x.desired==='boolean'){desired.set(x.slug,x.desired);dirty.add(x.slug);}}}catch{}}
+async function nativeCooldown(until){if(Number.isSafeInteger(until)&&until>Date.now())await mergeNativeGitCooldown(until);}
+async function nativeSave(){
+ if(busy)return;
+ const selected=comics.filter(c=>dirty.has(c.slug));if(!selected.length)return;
+ if(!globalThis.chrome?.runtime?.connect)throw Error('Install/enable the Open Reader Encrypt Git Companion extension, then reload this page. Save never falls back to individual REST blob transfers.');
+ if(!confirm('Save selected comics using local Git packfiles? Dedicated archive branches will be replaced by single snapshots. Older commit history becomes unreachable; GitHub controls physical garbage collection. Continue only for archives you are authorized to modify.'))return;
+ busy=true;stopped=false;persistNativeQueue();render();progress.hidden=false;progress.removeAttribute('value');$('#audit-results').hidden=true;$('#current-work').hidden=true;currentWork=null;
+ const slugs=new Set(selected.map(c=>c.slug));let receiptSlug='',receiptRows=[],planSlug='',planRows=[],planFingerprint='',settled=false,port;const totals=new Map(),checkpoints=new Map();
+ try{
+  const quota=await nativeQuotaSnapshot();
+  const job={version:1,id:crypto.randomUUID(),mode:'save',authorized:true,origin:location.origin,owner,jobs:selected.map(c=>({slug:c.slug,desired:!!desired.get(c.slug)})),quota};
+  logActivity('Starting local Git Save · '+selected.length+' comics');status('Connecting to local Git companion…');
+  port=chrome.runtime.connect(COMPANION_ID,{name:'encrypt-git-v1'});nativePort=port;
+  await new Promise((resolve,reject)=>{
+   let chain=Promise.resolve(),doneSeen=false,timer=setTimeout(()=>{if(!settled){settled=true;reject(Error('Local Git companion did not respond. Check one-time installation and reload.'));}},20000);
+   const finish=(ok,error)=>{if(settled)return;settled=true;clearTimeout(timer);ok?resolve():reject(Error(error||'Native Git Save stopped. Verified work retained.'));};
+   port.onDisconnect.addListener(()=>{const error=chrome.runtime.lastError?.message;if(doneSeen)chain.then(()=>finish(false,error||'Local Git companion disconnected; verified work retained.'));else finish(false,error||'Local Git companion disconnected; verified work retained.');});
+   port.onMessage.addListener(message=>{if(message.type==='done')doneSeen=true;clearTimeout(timer);chain=chain.then(async()=>{
+    if(settled)return;
+    if(message.type==='log'){logActivity(message.text);status(message.text);return;}
+    if(message.type==='cooldown'){await nativeCooldown(message.until);return;}
+    if(message.type==='progress'){const {repo,total,checkpoint}=message;if(typeof repo!=='string'||!Number.isSafeInteger(total)||total<0)return;if(currentWork?.repo!==repo)beginWork(repo,total);totals.set(repo,total);if(Number.isSafeInteger(checkpoint))checkpoints.set(repo,checkpoint);progress.max=Math.max(1,[...totals.values()].reduce((a,b)=>a+b,0));progress.value=[...checkpoints.values()].reduce((a,b)=>a+b,0);browserProgress(message);paintOverall();return;}
+    if(message.type==='done'){finish(message.ok===true,message.error);return;}
+    if(message.type!=='request'||typeof message.id!=='string')return;
+    try{
+     let result;
+     if(message.operation==='catalog'){const c=selected.find(c=>c.slug===message.slug);if(!c)throw Error('Unexpected comic');await verifyImportCatalog(c);result={ok:true};}
+     else if(message.operation==='plan'){const c=selected.find(c=>c.slug===message.slug);if(!c||message.write!==true||!Number.isSafeInteger(message.offset)||message.offset<0)throw Error('Unexpected catalog plan request');if(message.offset===0){planRows=await plan(c,true);planFingerprint=await digest(te.encode(JSON.stringify(planRows)));planSlug=c.slug;}if(planSlug!==c.slug||message.offset>planRows.length)throw Error('Unexpected catalog offset');const rows=planRows.slice(message.offset,message.offset+1000);result={rows,fingerprint:planFingerprint,more:message.offset+rows.length<planRows.length};}
+     else if(message.operation==='capacity'){const repo=message.repo;if(typeof repo!=='string'||![...slugs].some(slug=>repo.startsWith(slug+'-vol-')&&/^\d{3,16}$/.test(repo.slice(slug.length+5))))throw Error('Unexpected capacity request');result=await metadataCache(owner+':snapshot-capacity-v1').get(repo)||null;}
+     else if(message.operation==='receipts'){
+      if(!slugs.has(message.slug)||!Number.isSafeInteger(message.offset)||message.offset<0)throw Error('Unexpected receipt request');
+      if(receiptSlug!==message.slug){receiptRows=await nativeFileReceipts([{slug:message.slug}]).catch(()=>[]);receiptSlug=message.slug;}
+      const rows=receiptRows.slice(message.offset,message.offset+1000);result={rows,more:message.offset+rows.length<receiptRows.length};
+     }else{
+      const path=message.path,data=message.data;
+      if(typeof path!=='string'||!/^\/api\/encrypt\/(?:config|state|token|(?:manifest|overrides|manual-plan)\/[a-z0-9-]+)$/.test(path))throw Error('Unapproved companion request');
+      if(data!==null){if(!['/api/encrypt/token','/api/encrypt/state'].includes(path)||!slugs.has(data?.slug))throw Error('Unapproved companion write');}
+      else if(!['/api/encrypt/config','/api/encrypt/state'].includes(path)&&!slugs.has(path.split('/').pop()))throw Error('Unapproved companion read');
+      result=await site(path,data??undefined);
+      if(path==='/api/encrypt/state'&&data){states.set(data.slug,{...data,desired:data.desired?1:0});if(data.status==='verified'){dirty.delete(data.slug);persistNativeQueue();}render();}
+     }
+     port.postMessage({type:'reply',id:message.id,ok:true,result});
+    }catch(e){try{port.postMessage({type:'reply',id:message.id,ok:false,error:String(e.message||e).slice(0,500)});}catch{finish(false,'Companion disconnected');}}
+   }).catch(e=>finish(false,e.message));});
+   port.postMessage({type:'start',job});
+  });
+  status('All selected work verified.','Native Git batch transfers and single snapshots completed.');logActivity('Native Git Save completed');
+ }catch(e){status('Save paused or failed.',e.message);logActivity('Native Save stopped: '+e.message);}
+ finally{nativePort=null;if(port)try{port.disconnect();}catch{};busy=false;persistNativeQueue();render();}
+}
+
+async function start(mode){if(mode==='save'&&!navigator.locks)throw Error('Save requires browser Web Locks to prevent simultaneous archive updates; use a current Chrome or Edge browser');if(navigator.locks){await navigator.locks.request('open-reader-encrypt-migration',{ifAvailable:true},async lock=>{if(!lock){status('A migration is already running in another tab.');return;}await (mode==='save'?nativeSave():run(mode));});}else await run(mode);}
+$('#search').oninput=render;$('#check-all').onclick=checkAllComics;save.onclick=()=>start('save').catch(e=>status(e.message));verify.onclick=()=>start('verify').catch(e=>status(e.message));$('#verify-matches').onclick=()=>start('verify-matches').catch(e=>status(e.message));audit.onclick=()=>start('audit').catch(e=>status(e.message));$('#resume-audit').onclick=()=>start('resume').catch(e=>status(e.message));cancel.onclick=()=>{stopped=true;cancel.disabled=true;if(nativePort)try{nativePort.postMessage({type:'stop'});}catch{};status('Stopping safely; verified snapshots retained…');};window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
 let loadingCatalog=false;
 async function load(){
  if(loadingCatalog||busy)return;loadingCatalog=true;

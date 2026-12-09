@@ -155,7 +155,7 @@ def _open_reader_sync_choice(args, *, interactive=None, prompt=None):
     return False
 
 
-def _reader_workflow_choices(argv, *, interactive=None, prompt=None):
+def _reader_workflow_choices(argv, *, interactive=None, prompt=None, include_queue=False):
     """Focused by default after initial library setup; full audit is opt-in."""
     argv=list(argv)
     options={'--status','--archive-needed','--inspect','--audit-resources',
@@ -178,9 +178,12 @@ def _reader_workflow_choices(argv, *, interactive=None, prompt=None):
         print('What changed in Open Reader?\n'
               '  1) Current comic only\n'
               '  2) Homepage, Your Journey, Add Comic or other shared routes only\n'
-              '  3) Full library synchronization / audit',flush=True)
+              '  3) Full library synchronization / audit'
+              + ('\n  4) Process configured comic queue' if include_queue else ''),flush=True)
         answer=prompt('Choose publication workflow [default '+('1' if scope=='comic' else '3')+']: ').strip().lower()
         choices={'1':'comic','comic':'comic','2':'site','site':'site','3':'full','full':'full','':scope}
+        if include_queue:
+            choices.update({'4':'queue','queue':'queue'})
         if answer not in choices: raise SystemExit('Invalid publication choice; nothing changed.')
         scope=choices[answer]
     # Explicit focused commands never ask questions that turn them into a
@@ -767,6 +770,20 @@ def main() -> None:
     if sys.argv[1:2] == [_RETRY_CHILD_FLAG]:
         _archive_retry_child(sys.argv[2:])
         return
+    # Select the workflow BEFORE importing any site adapter. Some adapters
+    # check pending queue receipts at import and exit when all jobs are done.
+    # Explicit arguments ensure that site-only publication never enters that
+    # adapter queue path, even if the pending queue is empty.
+    menu_scope = None
+    if not sys.argv[1:] and sys.stdin.isatty() and not os.environ.get(_QUEUE_ENV):
+        menu_scope, _, _ = _reader_workflow_choices([], include_queue=True)
+        if menu_scope == 'queue':
+            sys.argv.append('--queue')
+        elif menu_scope == 'site':
+            sys.argv.extend(['--deploy', '--authorized', '--open-reader-update-scope',
+                             'site', '--skip-initial-github-check'])
+        else:
+            sys.argv.extend(['--resume', '--authorized', '--open-reader-update-scope', menu_scope])
     queue = _configured_series_queue(sys.argv[1:])
     if queue:
         # The legacy bootstrap can run a single comic and return zero; it must
@@ -805,14 +822,18 @@ def main() -> None:
     # first Cloudflare run despite requests/playwright already being installed.
     wrangler = ROOT / 'node_modules' / '.bin' / ('wrangler.cmd' if os.name == 'nt' else 'wrangler')
     if not _check_dependencies() or not wrangler.exists() or shutil.which('git') is None:
+        if scope == 'site':
+            raise SystemExit('Site-only deployment needs the installed dependencies, Git and local Wrangler. No comic bootstrap was started.')
         if '--require-complete' in sys.argv[1:]:
             raise SystemExit('Queued run cannot bootstrap missing prerequisites or claim completion.')
         _bootstrap()
     import reusable.engine as engine
     args = sys.argv[1:]
+    if menu_scope in ('comic', 'full'):
+        _preferences()
     if not args:
         _preferences()
-        args = ['--resume', '--authorized']
+        args = ['--deploy', '--authorized'] if scope == 'site' else ['--resume', '--authorized']
     if '--open-reader-update-scope' not in args and '--skip-open-reader-sync' not in args:
         args.extend(['--open-reader-update-scope', scope])
     if (skip_old or '--skip-initial-github-check' in chosen) and '--skip-initial-github-check' not in args:

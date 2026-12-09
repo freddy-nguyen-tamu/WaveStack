@@ -41,6 +41,7 @@ function quotaUpdate(fn){
  quotaDB??=new Promise((resolve,reject)=>{const r=indexedDB.open('open-reader-provider-quota-v1',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.onblocked=()=>reject(Error('Shared quota database blocked'));});
  return quotaDB.then(db=>new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'),s=tx.objectStore('state'),get=s.get('github');let result;get.onsuccess=()=>{try{const state=get.result||{writes:[],until:0};result=fn(state);s.put(state,'github');}catch(e){tx.abort();reject(e);}};tx.oncomplete=()=>resolve(result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Quota transaction aborted'));}));
 }
+export function mergeNativeGitCooldown(until){return quotaUpdate(s=>{s.until=Math.max(s.until||0,until);});}
 function quotaRoute(url,method,body){
  const u=new URL(url,globalThis.location?.href||'https://open-reader.invalid/'),p=u.pathname;
  if(u.origin==='https://api.github.com')return {cost:['GET','HEAD','OPTIONS'].includes(method)?0:1,provider:'github'};
@@ -62,7 +63,7 @@ function quotaRoute(url,method,body){
  if(!/^\/api\/(?:tan(?:\/|$)|tierlists(?:\/|$)|course-archives(?:\/|$)|tribute(?:\/|$)|manual-comics(?:\/|$)|comic-artwork(?:\/|$)|fable\/characters(?:\/|$)|arcade(?:\/|$)|encrypt(?:\/|$)|journey(?:\/|$))/.test(p))return null;
  const d1=/^\/api\/(?:manual-comics|arcade|fable|encrypt|journey)(?:\/|$)/.test(p);if(['GET','HEAD','OPTIONS'].includes(method))return {cost:0,provider:'worker',d1};
  // Reserve conservative costs for server-side metadata commits and provisioning.
- const cost=/\/token(?:\/|$)/.test(p)?(/\/tan\/|\/manual-comics\//.test(p)?7:1):p.startsWith('/api/tribute')?18:p.startsWith('/api/tierlists/')?Math.min(21,2+Math.ceil((typeof body==='string'?body.length:0)/(512*1024))):p.startsWith('/api/tan/')?4:p.startsWith('/api/course-archives')?2:d1?0:4;
+ const cost=p==='/api/encrypt/token'?4:/\/token(?:\/|$)/.test(p)?(/\/tan\/|\/manual-comics\//.test(p)?7:1):p.startsWith('/api/tribute')?18:p.startsWith('/api/tierlists/')?Math.min(21,2+Math.ceil((typeof body==='string'?body.length:0)/(512*1024))):p.startsWith('/api/tan/')?4:p.startsWith('/api/course-archives')?2:d1?0:4;
  return {cost,provider:'worker',d1};
 }
 // Each admission is reserved atomically BEFORE the network call. Old write
