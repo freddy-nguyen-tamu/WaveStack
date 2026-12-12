@@ -79,11 +79,13 @@ function asBytes(x){if(x instanceof ArrayBuffer)return new Uint8Array(x).slice()
 function isCard(x){return !!x&&x.length>CARD_TAG.length&&CARD_TAG.every((b,i)=>x[i]===b);}
 function wrapCard(x){const out=new Uint8Array(CARD_TAG.length+x.length);out.set(CARD_TAG);out.set(x,CARD_TAG.length);return out;}
 function validSOL(v){try{if(typeof v!=='string'||v.length<16||v.length>4*Math.ceil(MAX/3))return false;const h=atob(v.slice(0,16));return h.charCodeAt(0)===0&&h.charCodeAt(1)===191&&h.slice(6,10)==='TCSO';}catch{return false;}}
-function flashStorage(url,initial,imported=false){
+// OPEN_READER_FLASH_SAVE_V11
+function flashStorage(url,initial,imported=false,cloudGame=null){
  const native=window.localStorage,u=new URL(url,location.href),host=u.hostname+'/',path=u.pathname.replace(/^\//,'');
  const root=host+path+'/',folder=host+path.slice(0,path.lastIndexOf('/')+1);
- const allowed=k=>typeof k==='string'&&k.startsWith(host)&&k.length<4096&&!k.split('/').some(p=>p.startsWith('.'));
- const known=k=>allowed(k)&&(k.startsWith(root)||k.startsWith(folder)||(!imported&&/chaos[-_ ]?faction[-_ ]?2/i.test(k)));
+ const cloudHost=cloudGame?.cloudV5&&/^upload-[a-f0-9]{48}$/.test(cloudGame.id)&&/^[a-f0-9]{64}$/.test(cloudGame.version)&&cloudGame.id==='upload-'+cloudGame.version.slice(0,48)?'or-game-'+cloudGame.id.slice(7,39)+'.av-chatbot1.workers.dev/':null;
+ const allowed=k=>typeof k==='string'&&(k.startsWith(host)||(cloudHost&&k.startsWith(cloudHost)))&&k.length<4096&&!k.split('/').some(p=>p.startsWith('.'));
+ const known=k=>allowed(k)&&(k.startsWith(root)||k.startsWith(folder)||(cloudHost&&k.startsWith(cloudHost))||(!imported&&/chaos[-_ ]?faction[-_ ]?2/i.test(k)));
  const scan=()=>{const m=new Map();for(let i=0;i<native.length;i++){const k=native.key(i);if(allowed(k)){const v=native.getItem(k);if(validSOL(v))m.set(k,v);}}return m;};
  const owned=new Set(),baseline=scan(),externalWrites=new Set();
  window.addEventListener('storage',e=>{if(e.storageArea===native&&e.key&&allowed(e.key)&&!known(e.key)&&!owned.has(e.key))externalWrites.add(e.key);});
@@ -102,7 +104,7 @@ function flashStorage(url,initial,imported=false){
  // Game-specific native scope and exact prior cloud keys only. Root-scoped
  // keys newly written by this running Flash instance are detected via native
  // changes since startup. No unrelated site preferences are exported.
- const capture=()=>{const current=scan();for(const [k,v] of current)if(known(k)||(!externalWrites.has(k)&&(!baseline.has(k)||baseline.get(k)!==v)))owned.add(k);
+ const capture=()=>{const current=scan();for(const [k,v] of current)if(known(k)||((!cloudHost||k.startsWith(host+'/'))&&!externalWrites.has(k)&&(!baseline.has(k)||baseline.get(k)!==v)))owned.add(k);
   const entries=[...owned].filter(k=>current.has(k)).map(k=>[k,current.get(k)]).sort((a,b)=>a[0].localeCompare(b[0]));
   if(entries.length)hadNative=true;if(!hadNative)return null;
   // Do not replace an existing checkpoint with an empty snapshot if the
@@ -113,6 +115,32 @@ function flashStorage(url,initial,imported=false){
  };
  return capture;
 }
+// Imported Flash only: capture the Ruffle instance's own pagehide flush hook.
+// Do not dispatch pagehide globally, destroy the player, or fake a save state.
+// Ruffle does not expose a stable public flush API. Fail closed if the installed
+// build registers no identifiable hook; native storage synchronization remains.
+function watchCloudFlashFlush(){
+ const original=window.addEventListener,descriptor=Object.getOwnPropertyDescriptor(window,'addEventListener');
+ const hooks=new Set();let installed=false,reported=false;
+ function wrapped(type,listener,options){
+  const result=Reflect.apply(original,this,arguments);
+  if(this===window&&type==='pagehide'&&typeof listener==='function'){
+   const stack=String(new Error().stack||'');
+   if(/\/arcade\/ruffle\/[^\s)]+\.js(?:[:?]|\b)/i.test(stack))hooks.add(listener);
+  }
+  return result;
+ }
+ try{window.addEventListener=wrapped;installed=window.addEventListener===wrapped;}catch{}
+ return {
+  stop(){if(installed&&window.addEventListener===wrapped){if(descriptor)Object.defineProperty(window,'addEventListener',descriptor);else delete window.addEventListener;}},
+  flush(){
+   if(hooks.size!==1){if(!reported){reported=true;console.info('ARCADE_FLASH_FLUSH_UNAVAILABLE',{hooks:hooks.size});}return false;}
+   try{const callback=hooks.values().next().value;callback.call(window,new PageTransitionEvent('pagehide',{persisted:false}));return true;}
+   catch(e){if(!reported){reported=true;console.warn('ARCADE_FLASH_FLUSH_FAILED',e?.message);}return false;}
+  }
+ };
+}
+
 async function capturePSX(gm,hasFull){
  let reason='empty state';
  for(let i=0;i<3;i++){
@@ -159,7 +187,7 @@ async function checkpoint(force=false){
  if(!ready||!capture||blocked){if(force)status(blocked?'Cloud save blocked; resolve the previous error or conflict.':'Game is not ready to save yet.',true);return false;}
  if(running){await running;return force?checkpoint(true):false;}
  running=(async()=>{try{
-  if(force)status('Capturing game progress…');const captureStart=performance.now();const raw=await capture();lastCaptureMs=performance.now()-captureStart;console.info("ARCADE_SAVE_TIMING",{game:active.id,captureMs:lastCaptureMs,automatic:!force});if(!raw||!raw.byteLength){if(force)status(active.engine==='ruffle'?'No native Flash save detected yet. Finish a level or use the in-game save, then retry; Ruffle cannot snapshot arbitrary gameplay.':'Emulator returned no checkpoint; previous save preserved.',true);return false;}
+  if(force)status('Capturing game progress…');const captureStart=performance.now();const raw=await capture();lastCaptureMs=performance.now()-captureStart;console.info("ARCADE_SAVE_TIMING",{game:active.id,captureMs:lastCaptureMs,automatic:!force});if(!raw||!raw.byteLength){if(force)status(active.engine==='ruffle'?(active.cloudV5?'No native Flash save data detected after capture. The game may not have written progress, or this Ruffle build may not expose its flush hook. Complete a level and retry. Ruffle cannot snapshot arbitrary gameplay.':'No native Flash save detected yet. Finish a level or use the in-game save, then retry; Ruffle cannot snapshot arbitrary gameplay.'):'Emulator returned no checkpoint; previous save preserved.',true);return false;}
   checkpointKind=active.engine==='ruffle'?'Flash native progress':isCard(raw)?'PlayStation memory card (in-game progress only)':'Full emulator state';
   const bytes=new Uint8Array(raw);if(bytes.length>MAX)throw Error('Checkpoint exceeds 16 MiB');const hash=await digest(bytes);
   if(hash===lastHash){if(force)status(checkpointKind+' already synced.');return true;}
@@ -228,8 +256,13 @@ async function start(game){active=game;if(game.engine==='import-native'||(game.i
  if(initial===cloud.bytes && cloud.bytes)await setDraft({bytes:cloud.bytes,hash:lastHash,base:etag,pending:false});
  function begin(){ready=true;$('save').disabled=false;$('exit').disabled=false;status((initial?'Saved checkpoint supplied to emulator. ':'Game started. ')+(autosaveMs?'Cloud autosave enabled.':'Periodic autosave off; use Save now or Save & return.'));if(autosaveMs)timer=setInterval(()=>void checkpoint(),autosaveMs);if(initial&&draft?.pending&&draft.hash!==lastHash)void checkpoint();}
  if(game.engine==='ruffle'){
-  capture=flashStorage(romPath(game.files[0]),initial,!!game.imported);
-  const renderer=currentRenderer();const renderConfig=renderer==='auto'?{}:{preferredRenderer:renderer};window.RufflePlayer={config:{autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig}};await script('/arcade/ruffle/ruffle.js');const player=window.RufflePlayer.newest().createPlayer();$('game').append(player);await player.ruffle().load({url:romPath(game.files[0]),autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig});begin();status(initial?'Flash native save restored.':'Flash loaded. Progress syncs after the game writes its native save (if autosave enabled).');if(capture()&&autosaveMs)void checkpoint();
+  const nativeCapture=flashStorage(romPath(game.files[0]),initial,!!game.imported,game.cloudV5?game:null);
+  const flushTracker=game.cloudV5?watchCloudFlashFlush():null;
+  try{
+  const renderer=currentRenderer();const renderConfig=renderer==='auto'?{}:{preferredRenderer:renderer};window.RufflePlayer={config:{autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig}};await script('/arcade/ruffle/ruffle.js');const player=window.RufflePlayer.newest().createPlayer();$('game').append(player);await player.ruffle().load({url:romPath(game.files[0]),autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig});
+  }finally{flushTracker?.stop();}
+  capture=flushTracker?()=>{flushTracker.flush();return nativeCapture();}:nativeCapture;
+  begin();status(initial?'Flash native save restored.':'Flash loaded. Progress syncs after the game writes its native save (if autosave enabled).');if(capture()&&autosaveMs)void checkpoint();
  }else{
   const psx=game.engine==='psx';const gameUrl=psx?await loadDisc(game):game.imported?await GameStatic.file(game,status):romPath(game.files[0]);
   const bios=psx&&game.bios?game.files.find(f=>f.name===game.bios):null;
