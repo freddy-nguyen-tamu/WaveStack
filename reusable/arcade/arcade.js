@@ -14,8 +14,13 @@ function db(){return database??=new Promise((resolve,reject)=>{const r=indexedDB
 async function local(mode,value){const d=await db();return new Promise((resolve,reject)=>{const tx=d.transaction('drafts',mode==='get'?'readonly':'readwrite'),store=tx.objectStore('drafts');const r=mode==='get'?store.get(localKey):mode==='put'?store.put(value,localKey):store.delete(localKey);tx.oncomplete=()=>resolve(r.result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});}
 async function setDraft(value){draft=value;try{await local('put',value);}catch{status('Local storage unavailable; attempting cloud save.',true);}}
 function script(src){return new Promise((resolve,reject)=>{const s=document.createElement('script');s.src=src;s.onload=resolve;s.onerror=()=>reject(Error('Emulator runtime could not load'));document.head.append(s);});}
-const route=g=>`/arcade/${g.id}/`;
-function showLibrary(games){$('library').hidden=false;for(const game of games){const card=document.createElement('article'),h=document.createElement('h2'),p=document.createElement('p'),b=document.createElement('button');h.textContent=game.title;p.textContent=game.ready?(game.engine==='ruffle'?'Flash · native game saves':game.engine==='psx'?'PlayStation · emulator save states':'Arcade · emulator save states'):(game.reason||'Game files not installed');b.textContent='Play / continue';b.disabled=!game.ready;b.onclick=()=>location.assign(route(game));card.append(h,p,b);$('games').append(card);}status('Cloud saves connected.');}
+const route=g=>g.imported?`/games/${g.id}/`:`/arcade/${g.id}/`;
+// OPEN_READER_GAME_UX_V7
+let libraryRefresh=0;
+const catalogURL='/api/arcade/cloud/catalog';
+function showLibrary(games){$('library').hidden=false;const grid=$('games'),cards=new Map();grid.replaceChildren();for(const game of games){const c=GameCloud.gameCard(game,route(game));cards.set(game.id,c);grid.append(c.card);}GameCloud.loadCovers(cards);status('Cloud saves connected.');}
+async function refreshGameLibrary(){const seq=++libraryRefresh;const data=await (await expect(await fetch(catalogURL,{cache:'no-store'}))).json();if(data.cloudCatalogError)throw Error(data.cloudCatalogError);if(seq!==libraryRefresh)return;GameStatic.setCatalog(data);showLibrary(data.games);return data;}
+window.addEventListener('or-game-library-refresh',()=>refreshGameLibrary().catch(e=>status('Library refresh failed: '+e.message,true)));
 const savePath=()=>`save/${active.id}/${active.version}`;
 const romPath=f=>`${location.origin}${api}rom/${active.id}/${active.version}/${f.name}`;
 // Fetch immutable authenticated Cloudflare parts with bounded parallelism.
@@ -74,11 +79,11 @@ function asBytes(x){if(x instanceof ArrayBuffer)return new Uint8Array(x).slice()
 function isCard(x){return !!x&&x.length>CARD_TAG.length&&CARD_TAG.every((b,i)=>x[i]===b);}
 function wrapCard(x){const out=new Uint8Array(CARD_TAG.length+x.length);out.set(CARD_TAG);out.set(x,CARD_TAG.length);return out;}
 function validSOL(v){try{if(typeof v!=='string'||v.length<16||v.length>4*Math.ceil(MAX/3))return false;const h=atob(v.slice(0,16));return h.charCodeAt(0)===0&&h.charCodeAt(1)===191&&h.slice(6,10)==='TCSO';}catch{return false;}}
-function flashStorage(url,initial){
+function flashStorage(url,initial,imported=false){
  const native=window.localStorage,u=new URL(url,location.href),host=u.hostname+'/',path=u.pathname.replace(/^\//,'');
  const root=host+path+'/',folder=host+path.slice(0,path.lastIndexOf('/')+1);
  const allowed=k=>typeof k==='string'&&k.startsWith(host)&&k.length<4096&&!k.split('/').some(p=>p.startsWith('.'));
- const known=k=>allowed(k)&&(k.startsWith(root)||k.startsWith(folder)||/chaos[-_ ]?faction[-_ ]?2/i.test(k));
+ const known=k=>allowed(k)&&(k.startsWith(root)||k.startsWith(folder)||(!imported&&/chaos[-_ ]?faction[-_ ]?2/i.test(k)));
  const scan=()=>{const m=new Map();for(let i=0;i<native.length;i++){const k=native.key(i);if(allowed(k)){const v=native.getItem(k);if(validSOL(v))m.set(k,v);}}return m;};
  const owned=new Set(),baseline=scan(),externalWrites=new Set();
  window.addEventListener('storage',e=>{if(e.storageArea===native&&e.key&&allowed(e.key)&&!known(e.key)&&!owned.has(e.key))externalWrites.add(e.key);});
@@ -211,8 +216,11 @@ function configurePerformance(game){
  };
 }
 
+// OPEN_READER_BULK_STATIC_V3
+// OPEN_READER_CLOUD_PLAYBACK_V4
+function showStaticNative(game){active=null;$('player').hidden=false;$('title').textContent=game.title;for(const b of ['save','exit','export','full'])$(b).hidden=true;$('leave').textContent='Return to Games';$('stage').hidden=true;const box=document.createElement('article');$('player').append(box);GameStatic.native(game,box,status);}
 // OPEN_READER_QUEUED_UX_V2: normal emulator audio restored.
-async function start(game){active=game;$('player').hidden=false;$('title').textContent=game.title;$('save').disabled=true;$('exit').disabled=true;localKey=profile+'/'+game.id+'/'+game.version;
+async function start(game){active=game;if(game.engine==='import-native'||(game.imported&&['ps1','psp'].includes(game.platform))){showStaticNative(game);return;}$('player').hidden=false;$('title').textContent=game.title;$('save').disabled=true;$('exit').disabled=true;localKey=profile+'/'+game.id+'/'+game.version;
  configurePerformance(game);status('Checking cloud checkpoint before starting…');const cloud=await cloudRead();etag=cloud.etag;lastHash=cloud.bytes?await digest(cloud.bytes):'';
  try{draft=await local('get');}catch{draft=null;}
  let initial=cloud.bytes;fullCheckpoint=game.engine==='psx'&&!!cloud.bytes&&!isCard(cloud.bytes);
@@ -220,12 +228,12 @@ async function start(game){active=game;$('player').hidden=false;$('title').textC
  if(initial===cloud.bytes && cloud.bytes)await setDraft({bytes:cloud.bytes,hash:lastHash,base:etag,pending:false});
  function begin(){ready=true;$('save').disabled=false;$('exit').disabled=false;status((initial?'Saved checkpoint supplied to emulator. ':'Game started. ')+(autosaveMs?'Cloud autosave enabled.':'Periodic autosave off; use Save now or Save & return.'));if(autosaveMs)timer=setInterval(()=>void checkpoint(),autosaveMs);if(initial&&draft?.pending&&draft.hash!==lastHash)void checkpoint();}
  if(game.engine==='ruffle'){
-  capture=flashStorage(romPath(game.files[0]),initial);
+  capture=flashStorage(romPath(game.files[0]),initial,!!game.imported);
   const renderer=currentRenderer();const renderConfig=renderer==='auto'?{}:{preferredRenderer:renderer};window.RufflePlayer={config:{autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig}};await script('/arcade/ruffle/ruffle.js');const player=window.RufflePlayer.newest().createPlayer();$('game').append(player);await player.ruffle().load({url:romPath(game.files[0]),autoplay:'on',allowScriptAccess:false,allowNetworking:'internal',...renderConfig});begin();status(initial?'Flash native save restored.':'Flash loaded. Progress syncs after the game writes its native save (if autosave enabled).');if(capture()&&autosaveMs)void checkpoint();
  }else{
-  const psx=game.engine==='psx';const gameUrl=psx?await loadDisc(game):romPath(game.files[0]);
+  const psx=game.engine==='psx';const gameUrl=psx?await loadDisc(game):game.imported?await GameStatic.file(game,status):romPath(game.files[0]);
   const bios=psx&&game.bios?game.files.find(f=>f.name===game.bios):null;
-  const base='https://cdn.emulatorjs.org/4.2.3/data/';Object.assign(window,{EJS_player:'#game',EJS_core:psx?'pcsx_rearmed':'mame2003_plus',EJS_gameUrl:gameUrl,...(psx?{EJS_gameName:gameUrl.name,EJS_disableCue:true,EJS_defaultOptions:{retroarch_core:'pcsx_rearmed',...(performanceParams.get('frameskip')==='auto'?{pcsx_rearmed_frameskip_type:'auto'}:{})},...(bios?{EJS_biosUrl:romPath(bios)}:{})}:{}),EJS_pathtodata:base,EJS_gameID:parseInt((await digest(new TextEncoder().encode(localKey))).slice(0,8),16),EJS_startOnLoaded:true,EJS_volume:1,EJS_threads:psx&&threadedPSX(),EJS_disableDatabases:true,EJS_onGameStart:async()=>{try{const emulator=window.EJS_emulator;const gm=emulator?.gameManager;if(psx&&emulator?.getCore?.()!=='pcsx_rearmed')throw Error('Unexpected PlayStation core; cloud saves disabled to protect compatibility');if(!gm||typeof gm.getState!=='function'||typeof gm.loadState!=='function')throw Error('Save-state API unavailable');if(!psx&&gm.functions?.supportsStates&&!gm.functions.supportsStates())throw Error('This core does not support save states for this ROM');if(initial){if(psx)await restorePSX(gm,initial);else await gm.loadState(initial);status(isCard(initial)?'Memory card restored; use the in-game load menu.':'Checkpoint passed to emulator; verify that the fight resumed.');}if(psx&&initial&&!isCard(initial))fullCheckpoint=true;capture=psx?()=>capturePSX(gm,()=>fullCheckpoint):async()=>{const x=asBytes(await gm.getState());if(!x?.length)throw Error('Core returned empty state');return x;};if(initial&&!isCard(initial)){const b=document.createElement('button');b.textContent='Confirm resumed game & enable autosave';b.onclick=()=>{b.remove();begin();};$('player').querySelector('.actions').append(b);status('Cloud checkpoint loaded into emulator. Confirm that the game resumed before enabling autosave.');}else{begin();if(isCard(initial))status('Cloud memory card restored. Load in-game progress; autosave enabled.');}}catch(e){blocked=true;status('Game save unavailable: '+e.message,true);}}});
+  const base=game.imported?GameStatic.emulatorBase():'https://cdn.emulatorjs.org/4.2.3/data/';Object.assign(window,{EJS_player:'#game',EJS_core:game.imported?game.core:psx?'pcsx_rearmed':'mame2003_plus',EJS_gameUrl:gameUrl,...(game.imported?{EJS_gameName:game.files[0].name,...(game.platform==='ps1'?{EJS_disableCue:true}:{})}:{}),...(psx?{EJS_gameName:gameUrl.name,EJS_disableCue:true,EJS_defaultOptions:{retroarch_core:'pcsx_rearmed',...(performanceParams.get('frameskip')==='auto'?{pcsx_rearmed_frameskip_type:'auto'}:{})},...(bios?{EJS_biosUrl:romPath(bios)}:{})}:{}),EJS_pathtodata:base,EJS_gameID:parseInt((await digest(new TextEncoder().encode(localKey))).slice(0,8),16),EJS_startOnLoaded:true,EJS_volume:1,EJS_threads:psx&&threadedPSX(),...(game.platform==='psp'?{EJS_threads:!!window.crossOriginIsolated}:{}),EJS_disableDatabases:true,EJS_onGameStart:async()=>{try{const emulator=window.EJS_emulator;const gm=emulator?.gameManager;if(psx&&emulator?.getCore?.()!=='pcsx_rearmed')throw Error('Unexpected PlayStation core; cloud saves disabled to protect compatibility');if(!gm||typeof gm.getState!=='function'||typeof gm.loadState!=='function')throw Error('Save-state API unavailable');if(!psx&&gm.functions?.supportsStates&&!gm.functions.supportsStates())throw Error('This core does not support save states for this ROM');if(initial){if(psx)await restorePSX(gm,initial);else await gm.loadState(initial);status(isCard(initial)?'Memory card restored; use the in-game load menu.':'Checkpoint passed to emulator; verify that the fight resumed.');}if(psx&&initial&&!isCard(initial))fullCheckpoint=true;capture=psx?()=>capturePSX(gm,()=>fullCheckpoint):async()=>{const x=asBytes(await gm.getState());if(!x?.length)throw Error('Core returned empty state');return x;};if(initial&&!isCard(initial)){const b=document.createElement('button');b.textContent='Confirm resumed game & enable autosave';b.onclick=()=>{b.remove();begin();};$('player').querySelector('.actions').append(b);status('Cloud checkpoint loaded into emulator. Confirm that the game resumed before enabling autosave.');}else{begin();if(isCard(initial))status('Cloud memory card restored. Load in-game progress; autosave enabled.');}}catch(e){blocked=true;status('Game save unavailable: '+e.message,true);}}});
   // MAME ZIP keeps its basename; PSX File keeps the original CHD extension.
   await script(base+'loader.js');setTimeout(()=>{if(!ready&&!blocked)status('Emulator did not report game start. Verify the ROM/core combination in browser console.',true);},90000);
  }
@@ -250,12 +258,12 @@ if (homeReturn) {
   finally { leavingHome = false; }
  });
 }
-$('leave').onclick=e=>{if(!confirm('Leave without waiting for a cloud save? Recent progress may be lost.'))e.preventDefault();};
+$('leave').onclick=e=>{if(active&&!confirm('Leave without waiting for a cloud save? Recent progress may be lost.'))e.preventDefault();};
 $('save').onclick=()=>void checkpoint(true);
 $('exit').onclick=async()=>{if(await checkpoint(true)||(!blocked&&active?.engine==='ruffle'&&!draft&&!lastHash&&confirm('This Flash game has not written a save yet. Return anyway?')))location.assign('/games/');};
 $('export').onclick=()=>{if(!draft?.bytes){status('No local checkpoint available.',true);return;}const url=URL.createObjectURL(new Blob([draft.bytes],{type:'application/octet-stream'})),a=document.createElement('a');a.href=url;a.download=active.id+'-checkpoint.bin';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 $('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else $('stage').requestFullscreen().catch(e=>status(e.message,true));};
 window.addEventListener('online',()=>void checkpoint());document.addEventListener('visibilitychange',()=>{if(document.hidden)void checkpoint();});window.addEventListener('pagehide',()=>{void checkpoint();});
-(async()=>{try{const s=await req('session');if(s.status===401){status('Open Reader site session expired. Reload the page to continue.',true);return;}profile=(await (await expect(s)).json()).profile;$('who').textContent='Cloud saves enabled';const data=await (await expect(await fetch('/arcade/games.json',{cache:'no-store'}))).json();const id=location.pathname.split('/')[2];if(!id||id==='index.html')showLibrary(data.games);else{const g=data.games.find(g=>g.id===id);if(!g?.ready)throw Error(g?.reason||'Game not available');await start(g);}}catch(e){status(e.message,true);}})();
+(async()=>{try{const s=await req('session');if(s.status===401){status('Open Reader site session expired. Reload the page to continue.',true);return;}profile=(await (await expect(s)).json()).profile;$('who').textContent='Cloud saves enabled';const data=await (await expect(await fetch(catalogURL,{cache:'no-store'}))).json();const id=location.pathname.split('/')[2];GameStatic.setCatalog(data);if(!id||id==='index.html'){showLibrary(data.games);GameStatic.setup();if(data.cloudCatalogError)status(data.cloudCatalogError,true);}else{const g=data.games.find(g=>g.id===id);if(!g?.ready)throw Error(g?.reason||'Game not available');await start(g);}}catch(e){status(e.message,true);}})();
 
 

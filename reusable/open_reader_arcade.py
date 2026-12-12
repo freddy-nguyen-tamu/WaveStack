@@ -7,7 +7,7 @@ def stage_assets(root,stage):
     if not src.is_dir(): return
     dest=Path(stage)/'arcade'
     dest.mkdir(parents=True,exist_ok=True)
-    for name in ('index.html','arcade.css','arcade.js','arcade_codec.js','games.json'):
+    for name in ('index.html','arcade.css','arcade.js','arcade_codec.js','games.json','game_static.js','game_cloud_ui.js','open-reader-windows-connector.zip'):
         shutil.copy2(src/name,dest/name)
     # Canonical game chooser; keep /arcade/ and all existing player routes as
     # compatibility URLs. No game assets or save identifiers are duplicated.
@@ -15,9 +15,14 @@ def stage_assets(root,stage):
     chooser.mkdir(parents=True,exist_ok=True)
     shutil.copy2(src/'index.html',chooser/'index.html')
     games=json.loads((src/'games.json').read_text(encoding='utf-8'))['games']
+    from . import game_static
+    games=game_static.stage(root,stage,games)
     for game in games:
         folder=dest/game['id'];folder.mkdir(exist_ok=True)
         shutil.copy2(src/'index.html',folder/'index.html')
+        if game.get('imported'):
+            imported=chooser/game['id'];imported.mkdir(exist_ok=True)
+            shutil.copy2(src/'index.html',imported/'index.html')
     # Keep both permanent URLs usable even when an optional game is absent.
     installed={g['id'] for g in games}
     for game_id,title,filename in GAME_LINKS:
@@ -33,11 +38,12 @@ def stage_assets(root,stage):
 
 def hash_inputs(root,sha):
     root=Path(root);src=root/'reusable'/'arcade'
-    paths=[root/'.archiver_state'/'open_reader_arcade.json',root/'reusable'/'open_reader_arcade.py',root/'reusable'/'worker_addon'/'arcade_worker.mjs']
+    paths=[root/'.archiver_state'/'open_reader_arcade.json',root/'reusable'/'open_reader_arcade.py',root/'reusable'/'worker_addon'/'arcade_worker.mjs',root/'reusable'/'worker_addon'/'cloud_games_worker.mjs']
     if src.is_dir():paths.extend(p for p in src.rglob('*') if p.is_file())
     vendor=root/'.archiver_tools/open_reader_arcade/ruffle'
     if vendor.is_dir():paths.extend(p for p in vendor.rglob('*') if p.is_file() and p.suffix!='.map')
-    return {p.relative_to(root).as_posix():sha(p.read_bytes()) for p in paths if p.is_file()}
+    from . import game_static
+    return {**{p.relative_to(root).as_posix():sha(p.read_bytes()) for p in paths if p.is_file()},**game_static.hash_inputs(root,sha)}
 
 
 def bind_database(root,cfg):

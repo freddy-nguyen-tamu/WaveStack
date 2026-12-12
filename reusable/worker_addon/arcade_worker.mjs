@@ -1,6 +1,8 @@
 
 
 // All requests reach this module only after the existing Open Reader site gate.
+// OPEN_READER_WINDOWS_NATIVE_V5
+import {cloudGameRoute,mergedCatalog} from "./cloud_games_worker.mjs";
 const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
 const hash=async x=>hex(new Uint8Array(await crypto.subtle.digest('SHA-256',x)));
 const json=(data,status=200,headers={})=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'private,no-store','X-Content-Type-Options':'nosniff',...headers}});
@@ -9,7 +11,7 @@ const MAX=16*1024*1024, WIRE_MAX=4*Math.ceil(MAX/3)+5, CHUNK=1000000, KEY=/^[a-f
 // Stable non-secret save namespace shared by every authenticated site session.
 const SHARED_ID='a323db4c994cfafe10bac867f06304f665d465e6050fcb5abe1d0e55d5b0495c';
 async function body(req,max){if(Number(req.headers.get('Content-Length')||0)>max||!req.body)throw Error('Invalid body size');let n=0,parts=[];const reader=req.body.getReader();try{while(true){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>max){await reader.cancel();throw Error('Body too large');}parts.push(value);}}finally{reader.releaseLock();}const out=new Uint8Array(n);let p=0;for(const b of parts){out.set(b,p);p+=b.length;}return out;}
-async function catalog(req,env){const r=await env.ASSETS.fetch(new Request(new URL('/arcade/games.json',req.url)));if(!r.ok)throw Error('Arcade catalog unavailable');return await r.json();}
+async function catalog(req,env){return mergedCatalog(req,env);}
 // Called only after the outer Worker authenticates the site session.
 // Serve Cloudflare's own immutable static asset stream; never buffer or hash
 // megabytes in the Free Worker. The installer and browser verify SHA-256.
@@ -25,11 +27,16 @@ async function cloudDisc(req,env,path){
 }
 export async function arcadeRoute(req,env,{githubFile}){
  const u=new URL(req.url),path=u.pathname;
+ const cloud=await cloudGameRoute(req,env);if(cloud)return cloud;
  // The PlayStation core can use SharedArrayBuffer only on isolated documents.
  // Credentialless COEP supports the pinned public CDN's no-cors subresources
  // without sending them cookies. Same-origin authenticated resources still work.
  // Never apply these headers to the library, login, Fable, or other game routes.
  const psxPage=/^\/arcade\/bloody-roar-2\/(?:index\.html)?$/.test(path);
+ const importedPage=/^\/(?:arcade|games)\/upload-[a-f0-9]{48}\/(?:index\.html)?$/.test(path);
+ const runtimePage=/^\/game-static\/runtime\//.test(path);
+ if((importedPage||runtimePage)&&['GET','HEAD'].includes(req.method)){const asset=await env.ASSETS.fetch(req);const headers=new Headers(asset.headers);headers.set('Cross-Origin-Opener-Policy','same-origin');headers.set('Cross-Origin-Embedder-Policy','credentialless');headers.set('Cache-Control','private,no-store');return new Response(req.method==='HEAD'?null:asset.body,{status:asset.status,headers});}
+ if(/^\/game-static\/chunks\/[a-f0-9]{64}\.part$/.test(path)&&['GET','HEAD'].includes(req.method)){const asset=await env.ASSETS.fetch(req);const headers=new Headers(asset.headers);headers.set('Content-Type','application/octet-stream');headers.set('Cache-Control','private,no-store');return new Response(req.method==='HEAD'?null:asset.body,{status:asset.status,headers});}
  const codec=path==='/arcade/arcade_codec.js';
  if((codec||(psxPage&&u.searchParams.get('performance')!=='compat'))&&['GET','HEAD'].includes(req.method)){
   const asset=await env.ASSETS.fetch(req);
@@ -52,6 +59,7 @@ export async function arcadeRoute(req,env,{githubFile}){
  const [,action,slug,version,filename]=m,game=(await catalog(req,env)).games.find(g=>g.id===slug&&g.version===version&&g.ready);
  if(!game)return fail('Game/version unavailable',404);
  if(action==='rom'&&['GET','HEAD'].includes(req.method)){
+  if(game.imported){const f=game.files[0],p=game.parts?.[0];if(game.engine!=='ruffle'||game.parts.length!==1||f.name!==filename||!KEY.test(p.sha)||p.size!==f.size)return fail('Use the game chunk loader',404);const asset=await env.ASSETS.fetch(new Request(new URL('/game-static/chunks/'+p.sha+'.part',req.url),{method:req.method}));const headers=new Headers(asset.headers);headers.set('Content-Type','application/x-shockwave-flash');headers.set('Cache-Control','private,no-store');return new Response(req.method==='HEAD'?null:asset.body,{status:asset.status,headers});}
   const f=game.files.find(f=>f.name===filename);if(!f||!KEY.test(f.sha)||!Number.isSafeInteger(f.size)||f.size<=0||f.size>32*1024*1024)return fail('Unknown game asset',404);
   if(game.engine==='psx'&&game.disc?.parts?.includes(f.name))return cloudDisc(req,env,`/arcade-disc/${f.sha}/${f.name}`);
   const headers={'Content-Type':'application/octet-stream','Content-Length':String(f.size),'Cache-Control':'private,no-store','X-Content-Type-Options':'nosniff'};
