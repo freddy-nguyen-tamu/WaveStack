@@ -20,6 +20,7 @@ async function schema(db){if(!initialized.has(db)){const p=(async()=>{for(const 
  'CREATE TABLE IF NOT EXISTS or_movie_drive_oauth (state TEXT PRIMARY KEY,verifier TEXT NOT NULL,session TEXT NOT NULL,expires INTEGER NOT NULL)',
  'CREATE TABLE IF NOT EXISTS or_movie_drive_storage (id TEXT PRIMARY KEY)',
  'CREATE TABLE IF NOT EXISTS or_movie_drive_parts (id TEXT NOT NULL,i INTEGER NOT NULL,size INTEGER NOT NULL,plain TEXT NOT NULL,git TEXT NOT NULL,encoded TEXT NOT NULL,file TEXT NOT NULL,email TEXT NOT NULL,state TEXT NOT NULL,lease INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(id,i))',
+ 'CREATE TABLE IF NOT EXISTS or_movie_drive_part_placements (id TEXT NOT NULL,i INTEGER NOT NULL,file TEXT NOT NULL,email TEXT NOT NULL,parent TEXT NOT NULL,proof TEXT NOT NULL,PRIMARY KEY(id,i))',
  'CREATE TABLE IF NOT EXISTS or_movie_drive_replaced_parts (file TEXT PRIMARY KEY,id TEXT NOT NULL,i INTEGER NOT NULL,email TEXT NOT NULL,reason TEXT NOT NULL,created INTEGER NOT NULL)'])await db.prepare(sql).run();})().catch(e=>{initialized.delete(db);throw e;});initialized.set(db,p);}await initialized.get(db);}
 async function body(req,deps,max=250000){const b=await deps.boundedBody(req,max);if(!b)fail('Invalid or oversized request',413);try{return JSON.parse(new TextDecoder().decode(b));}catch{fail('Invalid JSON');}}
 async function movie(db,id){if(!ID.test(id||''))fail('Invalid movie ID');const m=await one(db,'SELECT * FROM or_movies_v1 WHERE id=?',id);if(!m)fail('Movie not found',404);return m;}
@@ -34,7 +35,7 @@ async function verify(env,deps,m,v,b){const plan=volumePlan(m.size,v);if(!HASH.t
 const DRIVE_FOLDER='1T6JptqdSo_5tgCT42zrxNEJ3oSRClVho';
 const DRIVE_SCOPE='https://www.googleapis.com/auth/drive';
 const GOOGLE='https://www.googleapis.com', TOKEN_URL='https://oauth2.googleapis.com/token';
-const FILE_FIELDS='id,name,size,sha256Checksum,parents,trashed,appProperties';
+const FILE_FIELDS='id,name,size,sha256Checksum,parents,trashed,appProperties,ownedByMe,driveId';
 const b64url=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
 const te2=new TextEncoder();
@@ -89,37 +90,65 @@ async function refreshPartMetadata(token,f,m,part,row){
  for(const delay of [0,300,1000]){if(delay)await new Promise(r=>setTimeout(r,delay));f=await getFile(token,row.file);if(f&&!fileProblems(f,m,part,row).length)return f;}
  return f;
 }
-// MOVIE_PARENT_RECONCILIATION_V2
-// Move only an unpublished app-created file whose identity and bytes match.
-async function reconcilePartParent(token,f,m,part,row){
- const problems=fileProblems(f,m,part,row);
- if(problems.length!==1||problems[0]!=='parent'||m.state!=='pending'||!['pending','quota'].includes(row.state))return f;
- // Re-read instead of trusting the response from the upload session.
- f=await getFile(token,row.file);
- const fresh=fileProblems(f,m,part,row);
- if(fresh.length!==1||fresh[0]!=='parent')return f;
- // The intended folder must be writable by the actual part owner account.
- await folder(token);
- const q=new URLSearchParams({addParents:DRIVE_FOLDER,fields:FILE_FIELDS});
+// MOVIE_DRIVE_PLACEMENT_V3
+// Folder membership is separate from cryptographic identity. Only provider-confirmed
+// locations are accepted. A private owner My Drive root is the explicit fallback.
+function contentProblems(f,m,part,row){return fileProblems(f,m,part,row).filter(p=>p!=='parent');}
+function checkPartContent(f,m,part,row){const p=contentProblems(f,m,part,row);if(p.length)fail('Drive movie part '+(part.i+1)+' metadata/checksum mismatch ('+p.join(', ')+'); no publication',409);}
+async function ownRoot(token){
+ const r=await googleJSON('/drive/v3/files/root?fields=id,mimeType,trashed,ownedByMe,driveId',token);
+ if(!r||!/^[-\w]{8,200}$/.test(r.id||'')||r.mimeType!=='application/vnd.google-apps.folder'||r.trashed||r.driveId||r.ownedByMe!==true)fail('Cannot verify owner My Drive root; no publication',409);
+ return r.id;
+}
+async function listedIn(token,parent,part,row){
+ if(!/^[-\w]{8,200}$/.test(parent)||!/^or-movie-[a-f0-9]{64}-part-\d{6}\.py$/.test(part.name))fail('Invalid placement lookup',409);
+ let page='';for(let n=0;n<5;n++){
+  const q=new URLSearchParams({q:"'"+parent+"' in parents and name = '"+part.name+"' and trashed = false",fields:'nextPageToken,incompleteSearch,files(id)',pageSize:'100',spaces:'drive',corpora:'user'});if(page)q.set('pageToken',page);
+  const j=await googleJSON('/drive/v3/files?'+q.toString(),token);
+  if(j.files?.some(x=>x.id===row.file))return true;
+  if(!j.nextPageToken)return false;page=j.nextPageToken;
+ }return false;
+}
+async function placementProof(token,f,parent,part,row){
+ if(f.parents?.includes(parent))return 'metadata';
+ // Independent folder listing proves membership if files.get omits parents.
+ if(await listedIn(token,parent,part,row))return 'folder-list';
+ return null;
+}
+async function preferredMovieParent(db,token,email){
+ const previous=await one(db,'SELECT parent FROM or_movie_drive_part_placements WHERE email=? AND parent<>? LIMIT 1',email,DRIVE_FOLDER);
+ if(!previous)return DRIVE_FOLDER;
+ const root=await ownRoot(token);return previous.parent===root?root:DRIVE_FOLDER;
+}
+async function reconcilePartPlacement(token,f,m,part,row,preferred=DRIVE_FOLDER){
+ if(m.state!=='pending'||!['pending','quota'].includes(row.state))fail('Part placement is immutable',409);
+ // Always perform a fresh independent read, never trust the upload response alone.
+ f=await getFile(token,row.file);for(const delay of [300,1000]){if(f&&!contentProblems(f,m,part,row).length)break;await new Promise(r=>setTimeout(r,delay));f=await getFile(token,row.file);}
+ checkPartContent(f,m,part,row);
+ let proof=await placementProof(token,f,DRIVE_FOLDER,part,row);
+ if(proof)return {parent:DRIVE_FOLDER,proof};
+ // The shared folder is not an identity boundary. Fall back ONLY to the actual
+ // owning account's verified My Drive root, not an arbitrary folder or account.
+ if(f.ownedByMe!==true||f.driveId)fail('Shared folder membership unconfirmed and file ownership not established; no publication',409);
+ const root=await ownRoot(token);
+ proof=await placementProof(token,f,root,part,row);
+ if(proof)return {parent:root,proof:'owner-root-'+proof};
  const old=Array.isArray(f.parents)?f.parents:[];
- if(old.length>1||old.some(p=>typeof p!=='string'||!/^[-\w]+$/.test(p)))fail('Unexpected Drive parent metadata; no folder change attempted',409);
- if(old.length)q.set('removeParents',old.join(','));
+ if(old.length>1||old.some(p=>typeof p!=='string'||!/^[-\w]{8,200}$/.test(p)))fail('Unexpected Drive parent metadata; no folder change attempted',409);
+ const q=new URLSearchParams({addParents:root,fields:FILE_FIELDS});if(old.length)q.set('removeParents',old.join(','));
  const response=await googleFetch(GOOGLE+'/drive/v3/files/'+encodeURIComponent(row.file)+'?'+q.toString(),{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:'{}'});
- if(!response.ok)await googleError(response,'Repair movie part parent folder');
- // Independently verify the stored file, never accept the PATCH response alone.
- f=await refreshPartMetadata(token,null,m,part,row);
- verifyFile(f,m,part,row);
- return f;
+ if(!response.ok)await googleError(response,'Repair movie part placement into owner My Drive');
+ for(const delay of [0,300,1000]){if(delay)await new Promise(r=>setTimeout(r,delay));f=await getFile(token,row.file);checkPartContent(f,m,part,row);if(f.ownedByMe!==true||f.driveId)fail('Part ownership changed; no publication',409);proof=await placementProof(token,f,root,part,row);if(proof)return {parent:root,proof:'owner-root-'+proof};}
+ fail('Drive part '+(part.i+1)+' placement could not be confirmed by file metadata or folder listing; no publication',409);
 }
 async function newId(token){const j=await googleJSON('/drive/v3/files/generateIds?count=1&space=drive&type=files',token);const id=j.ids?.[0];if(typeof id!=='string'||!/^[-\w]{8,200}$/.test(id))fail('Google did not return a valid reserved file ID',503);return id;}
-async function sendPart(req,token,m,part,row){const n=wrapperSize(part.size);const meta={id:row.file,name:part.name,parents:[DRIVE_FOLDER],mimeType:'application/octet-stream',appProperties:{orMovie:m.id,orPart:String(part.i)}};const init=await googleFetch(GOOGLE+'/upload/drive/v3/files?uploadType=resumable&fields='+encodeURIComponent(FILE_FIELDS),{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json','X-Upload-Content-Type':'application/octet-stream','X-Upload-Content-Length':String(n)},body:JSON.stringify(meta)});if(!init.ok)await googleError(init,'Create Drive upload session');let loc;try{loc=new URL(init.headers.get('Location'));}catch{fail('Google did not return an upload session',503);}if(loc.protocol!=='https:'||loc.hostname!=='www.googleapis.com'||!loc.pathname.startsWith('/upload/drive/'))fail('Unexpected Google upload session URL',503);if(!req.body)fail('Part body missing');let body=req.body,copy=null;if(typeof FixedLengthStream!=='undefined'){const stream=new FixedLengthStream(n);copy=body.pipeTo(stream.writable);copy.catch(()=>{});body=stream.readable;}const r=await googleFetch(loc.href,{method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Type':'application/octet-stream','Content-Length':String(n),'Content-Range':`bytes 0-${n-1}/${n}`},body,duplex:'half'});if(!r.ok){if(copy)copy.catch(()=>{});await googleError(r,'Upload Drive movie part');}if(copy)await copy;return r.json();}
+async function sendPart(req,token,m,part,row,parent=DRIVE_FOLDER){const n=wrapperSize(part.size);const meta={id:row.file,name:part.name,parents:[parent],mimeType:'application/octet-stream',appProperties:{orMovie:m.id,orPart:String(part.i)}};const init=await googleFetch(GOOGLE+'/upload/drive/v3/files?uploadType=resumable&fields='+encodeURIComponent(FILE_FIELDS),{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json','X-Upload-Content-Type':'application/octet-stream','X-Upload-Content-Length':String(n)},body:JSON.stringify(meta)});if(!init.ok)await googleError(init,'Create Drive upload session');let loc;try{loc=new URL(init.headers.get('Location'));}catch{fail('Google did not return an upload session',503);}if(loc.protocol!=='https:'||loc.hostname!=='www.googleapis.com'||!loc.pathname.startsWith('/upload/drive/'))fail('Unexpected Google upload session URL',503);if(!req.body)fail('Part body missing');let body=req.body,copy=null;if(typeof FixedLengthStream!=='undefined'){const stream=new FixedLengthStream(n);copy=body.pipeTo(stream.writable);copy.catch(()=>{});body=stream.readable;}const r=await googleFetch(loc.href,{method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Type':'application/octet-stream','Content-Length':String(n),'Content-Range':`bytes 0-${n-1}/${n}`},body,duplex:'half'});if(!r.ok){if(copy)copy.catch(()=>{});await googleError(r,'Upload Drive movie part');}if(copy)await copy;return r.json();}
 async function drivePart(req,env,db,m,i){const part=partInfo(m,i);let row=await one(db,'SELECT * FROM or_movie_drive_parts WHERE id=? AND i=?',m.id,i);if(req.method==='GET'){if(m.state!=='ready'||row?.state!=='ready')fail('Movie part not published',404);const current=await activeAccount(db);let r;const read=async email=>googleFetch(GOOGLE+'/drive/v3/files/'+encodeURIComponent(row.file)+'?alt=media',{headers:{Authorization:'Bearer '+await access(env,db,email)}});if(current&&current.email!==row.email){try{r=await read(current.email);}catch(e){if(e.code!=='DRIVE_RECONNECT')throw e;}if(r&&!r.ok&&![401,403,404].includes(r.status))await googleError(r,'Download movie part');if(r?.status===403){const b=await r.clone().json().catch(()=>({}));const reason=b.error?.errors?.[0]?.reason;if(!['insufficientFilePermissions','forbidden','notFound'].includes(reason))await googleError(r,'Download movie part');}}if(!r?.ok)r=await read(row.email);if(!r.ok)await googleError(r,'Download movie part');return new Response(r.body,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});}
  if(req.method!=='PUT'||m.state!=='pending')fail('Movie part immutable or invalid operation',409);const plain=req.headers.get('X-OR-Plain'),git=req.headers.get('X-OR-Git'),encoded=req.headers.get('X-OR-Encoded');if(!ID.test(plain||'')||!HASH.test(git||'')||!ID.test(encoded||'')||Number(req.headers.get('Content-Length'))!==wrapperSize(part.size))fail('Invalid movie part headers or size');if(row&&(row.plain!==plain||row.git!==git||row.encoded!==encoded))fail('Reserved part differs from source; retry original movie',409);if(row?.state==='ready')return json(partJSON(row));
  const {a,token}=await writable(env,db);if(!row){const id=await newId(token);await run(db,"INSERT OR IGNORE INTO or_movie_drive_parts(id,i,size,plain,git,encoded,file,email,state,lease) VALUES(?,?,?,?,?,?,?,?,'pending',0)",m.id,i,part.size,plain,git,encoded,id,a.email);row=await one(db,'SELECT * FROM or_movie_drive_parts WHERE id=? AND i=?',m.id,i);}if(row.plain!==plain||row.git!==git||row.encoded!==encoded)fail('Conflicting reservation',409);if(row.state==='ready')return json(partJSON(row));
  const lease=Date.now()+300000;const lock=await run(db,"UPDATE or_movie_drive_parts SET lease=? WHERE id=? AND i=? AND lease<? AND state<>'ready'",lease,m.id,i,Date.now());if(changes(lock)!==1)fail('Part upload already in progress; retry later',409);
  try{let ownerToken=row.email===a.email?token:await access(env,db,row.email);let f=await getFile(ownerToken,row.file);
  if(f&&fileProblems(f,m,part,row).length)f=await refreshPartMetadata(ownerToken,f,m,part,row);
- f=await reconcilePartParent(ownerToken,f,m,part,row);
  const damaged=replaceablePart(f,m,part,row,a.email);
  if(damaged||(!f&&row.email!==a.email)){
   if(row.email!==a.email&&row.state!=='quota')needsAccount('DRIVE_RECONNECT','An unfinished part belongs to '+row.email+'; reconnect that account to reconcile it safely.');
@@ -129,8 +158,10 @@ async function drivePart(req,env,db,m,i){const part=partInfo(m,i);let row=await 
   if(changes(updated)!==1)fail('Part reservation changed; retry the same video',409);
   row={...row,file:id,email:a.email,state:'pending'};ownerToken=token;f=null;
  }
- if(!f){try{f=await sendPart(req,ownerToken,m,part,row);}catch(e){if(e.code==='DRIVE_STORAGE_FULL'){await setFull(db,row.email);await run(db,"UPDATE or_movie_drive_parts SET state='quota' WHERE id=? AND i=? AND lease=?",m.id,i,lease);}throw e;}}
- f=await refreshPartMetadata(ownerToken,f,m,part,row);f=await reconcilePartParent(ownerToken,f,m,part,row);verifyFile(f,m,part,row);await run(db,"UPDATE or_movie_drive_parts SET state='ready',lease=0 WHERE id=? AND i=? AND lease=?",m.id,i,lease);return json(partJSON(row));}finally{await run(db,'UPDATE or_movie_drive_parts SET lease=0 WHERE id=? AND i=? AND lease=?',m.id,i,lease);}}
+ if(!f){try{f=await sendPart(req,ownerToken,m,part,row,await preferredMovieParent(db,ownerToken,row.email));}catch(e){if(e.code==='DRIVE_STORAGE_FULL'){await setFull(db,row.email);await run(db,"UPDATE or_movie_drive_parts SET state='quota' WHERE id=? AND i=? AND lease=?",m.id,i,lease);}throw e;}}
+ const placement=await reconcilePartPlacement(ownerToken,f,m,part,row);
+ await run(db,'INSERT INTO or_movie_drive_part_placements(id,i,file,email,parent,proof) VALUES(?,?,?,?,?,?) ON CONFLICT(id,i) DO UPDATE SET file=excluded.file,email=excluded.email,parent=excluded.parent,proof=excluded.proof',m.id,i,row.file,row.email,placement.parent,placement.proof);
+ const finished=await run(db,"UPDATE or_movie_drive_parts SET state='ready',lease=0 WHERE id=? AND i=? AND lease=? AND file=? AND state<>'ready'",m.id,i,lease,row.file);if(changes(finished)!==1)fail('Part reservation changed; retry to reconcile',409);return json(partJSON(row));}finally{await run(db,'UPDATE or_movie_drive_parts SET lease=0 WHERE id=? AND i=? AND lease=?',m.id,i,lease);}}
 
 export async function moviesRoute(req,env,deps){const u=new URL(req.url),p=u.pathname;if(!p.startsWith('/api/movies/'))return null;try{if(!env.JOURNEY_DB)fail('Existing Journey D1 database binding required',503);if(!['GET','HEAD'].includes(req.method)&&req.headers.get('Origin')!==u.origin)fail('Same-origin request required',403);const db=env.JOURNEY_DB;await schema(db);
  const sub=p.match(/^\/api\/movies\/subtitles\/([a-f0-9]{64})(?:\/([a-f0-9]{64}))?$/);
