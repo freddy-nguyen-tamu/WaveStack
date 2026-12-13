@@ -553,6 +553,8 @@ def _reader_hash(root):
     files.update(tribute_hash_inputs(root))
     from .open_reader_encrypt import hash_inputs as encrypt_hash_inputs
     files.update(encrypt_hash_inputs(root))
+    from .open_reader_movies import hash_inputs as movies_hash_inputs
+    files.update(movies_hash_inputs(root))
     return sha(canonical(files))
 
 
@@ -1283,6 +1285,8 @@ def stage_worker_assets(root, registry, stage, *, partial_records=None):
     stage_tribute(root, stage)
     from .open_reader_encrypt import stage_assets as stage_encrypt
     stage_encrypt(root, stage)
+    from .open_reader_movies import stage_assets as stage_movies
+    stage_movies(root, stage)
     from .open_reader_tierlists import stage_save_queue
     stage_save_queue(root, stage)
     partitions.stage_metadata(stage)

@@ -9,6 +9,7 @@ import { tributeRoute } from './tribute_worker.mjs';
 import { manualRoute, manualEncryptionPlan } from './manual_import_worker.mjs';
 import {restoreStorage} from './comic_storage_codec.mjs';
 import {encryptionRoute} from './comic_encryption_worker.mjs';
+import {moviesRoute} from './movies_worker.mjs';
 import { arcadeRoute } from './arcade_worker.mjs';
 import { journeyRoute, journeyConfigured, archiveJourneyEvents } from './journey_worker.mjs';
 /* Cloudflare Worker entrypoint for the EXISTING shared-reader assets.
@@ -830,7 +831,8 @@ export default {
     if((req.method==='GET'||req.method==='HEAD')&&[
       '/open-reader-save-worker.js', '/tiers/pack_upload.mjs',
       '/courses/course_upload.mjs', '/courses/archive_zip.mjs',
-      '/manual-direct-upload.js'
+      '/manual-direct-upload.js',
+      '/movies/media-sw.mjs', '/movies/codec.mjs', '/movies/github.mjs', '/movies/ranges.mjs'
     ].includes(path)){
       const code=await env.ASSETS.fetch(new Request(new URL(path,u.origin),{method:req.method}));
       if(!code.ok)return code;
@@ -847,6 +849,8 @@ export default {
     if(!await validSession(req,env))return unauthenticated(req);
     const enc=await encryptionRoute(req,env,{logicalAsset,getOverrides,manualEncryptionPlan,githubConfigured,safeOverride,mintGithubToken,githubToken,githubGuardFetch,githubFailure,boundedBody});
     if(enc)return renewIfNeeded(req,env,enc);
+    const movies=await moviesRoute(req,env,{githubConfigured,mintGithubToken,githubToken,githubGuardFetch,boundedBody});
+    if(movies)return path==='/api/movies/drive-connect'?movies:renewIfNeeded(req,env,movies);
     const tan=await tanRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});
     if(tan)return renewIfNeeded(req,env,tan);
     const tiers=await tierListRoute(req,env,{githubConfigured,mintGithubToken,boundedBody});

@@ -298,5 +298,28 @@ $('export').onclick=()=>{if(!draft?.bytes){status('No local checkpoint available
 $('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else $('stage').requestFullscreen().catch(e=>status(e.message,true));};
 window.addEventListener('online',()=>void checkpoint());document.addEventListener('visibilitychange',()=>{if(document.hidden)void checkpoint();});window.addEventListener('pagehide',()=>{void checkpoint();});
 (async()=>{try{const s=await req('session');if(s.status===401){status('Open Reader site session expired. Reload the page to continue.',true);return;}profile=(await (await expect(s)).json()).profile;$('who').textContent='Cloud saves enabled';const data=await (await expect(await fetch(catalogURL,{cache:'no-store'}))).json();const id=location.pathname.split('/')[2];GameStatic.setCatalog(data);if(!id||id==='index.html'){showLibrary(data.games);GameStatic.setup();if(data.cloudCatalogError)status(data.cloudCatalogError,true);}else{const g=data.games.find(g=>g.id===id);if(!g?.ready)throw Error(g?.reason||'Game not available');await start(g);}}catch(e){status(e.message,true);}})();
-
+// OPEN_READER_GAME_BACK_V125
+(()=>{
+ if(!/^\/(?:games|arcade)\/[^/]+\/(?:index\.html)?$/.test(location.pathname))return;
+ const home=document.getElementById('home-return');if(!home)return;
+ const header=home.closest('header');if(!header)return;
+ // Reuse the staged safe Back link when present (bundled games). Dynamic uploaded
+ // routes reuse the library HTML and therefore need a new, separate link.
+ const existing=header.querySelector('a[href="/games/"]');
+ const back=existing||document.createElement('a');
+ back.href='/games/';back.textContent='‹ Back to Games';back.title='Back to Games';
+ back.setAttribute('aria-label','Back to Games');back.classList.add('or-parent-back');
+ back.style.cssText='display:inline-flex;align-items:center;white-space:nowrap;background:#febd69;color:#17212d;border:1px solid #d6a44f;border-radius:5px;padding:8px 12px;font-weight:600;text-decoration:none';
+ home.after(back);
+ // Preserve the staged ID, but handle hidden native-player controls safely.
+ if(!back.id)back.id='or-game-back-v125';
+ back.addEventListener('click',e=>{
+  if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.button!==0)return;
+  const player=document.getElementById('player'),exit=document.getElementById('exit');
+  if(!player||player.hidden)return;
+  e.preventDefault();e.stopImmediatePropagation();
+  if(exit&&!exit.hidden&&!exit.disabled){exit.click();return;}
+  if(confirm('Return to Games? Any unsaved game progress may be lost.'))location.assign('/games/');
+ },true);
+})();
 

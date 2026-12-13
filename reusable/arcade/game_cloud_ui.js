@@ -45,7 +45,25 @@ const selectionKey=f=>JSON.stringify([f.name,f.size,f.lastModified]);
 const gameAccept={description:'Game files',accept:{'application/octet-stream':['.gba','.nds','.smc','.sfc','.swf','.iso','.cso','.chd','.apk','.xapk']}};
 const supportedGameName=n=>/\.(gba|nds|smc|sfc|swf|iso|cso|chd|apk|xapk)$/i.test(n);
 async function handleRead(handle){if(!handle)return false;if(typeof handle.queryPermission!=='function')return true;if(await handle.queryPermission({mode:'read'})==='granted')return true;if(typeof handle.requestPermission!=='function')return false;return await handle.requestPermission({mode:'read'})==='granted';}
-function setupUI(parent){
+// OPEN_READER_RETIRED_ANDROID_V13
+function retiredAndroidCleanup(parent){
+ const d=el('details');d.id='or-retired-android-cleanup';d.append(el('summary','Remove old Android browser cache (optional)'));
+ const host='open-reader-android-lite.av-chatbot1.workers.dev';
+ const msg=el('p','The previous Android browser runtime has been retired. Clearing its cached phone removes its local Android apps and progress permanently, but does not delete uploaded games or Open Reader cloud saves. Close all old Android player tabs first.');
+ const result=el('p');result.setAttribute('role','status');
+ const manual=el('p','Without the updated connector: open Chrome settings at chrome://settings/content/all (Edge: edge://settings/content/all), search for '+host+', then delete only that site’s data. If an embedded entry is listed separately, remove the retired runtime entry as well. Do not clear the main Open Reader site.');
+ const link=el('a','Download updated Windows Game Connector');link.href='/arcade/open-reader-windows-connector.zip';link.download='OpenReader-Windows-Connector.zip';
+ d.append(msg,button('Clear retired Android cache',()=>{
+  if(!window.chrome?.runtime?.sendMessage){result.textContent='Use browser settings below or update the connector.';return;}
+  try{chrome.runtime.sendMessage(EXT,{action:'open-retired-android-cleanup'},r=>{
+   if(chrome.runtime.lastError||!r?.ok){result.textContent='Updated connector not available. Use the manual instructions or install the updated connector, then reload its extension.';return;}
+   result.textContent='Confirm removal in the connector tab. Nothing is deleted until you approve there.';
+  });}catch(e){result.textContent='Use browser settings below: '+e.message;}
+ }),result,manual,link);
+ parent.prepend(d);
+}
+
+function setupUI(parent){retiredAndroidCleanup(parent);
  const section=el('section');section.className='or-game-upload';const h=el('h2','Add games from this device'),input=el('input'),select=el('select'),log=el('div');log.className='or-game-upload-log';log.setAttribute('role','log');log.setAttribute('aria-live','polite');
  input.type='file';input.multiple=true;input.accept=gameAccept.accept['application/octet-stream'].join(',');input.setAttribute('aria-label','Select game files');input.hidden=true;select.setAttribute('aria-label','ISO platform');for(const [v,t] of [['auto','Auto-detect ISO'],['ps1','ISO: PlayStation 1'],['ps2','ISO: PlayStation 2'],['psp','ISO: PSP'],['pc','ISO: Windows PC']]){let o=el('option',t);o.value=v;select.append(o);}
  const current=progressWidget('Current game upload'),total=progressWidget('Total uploads');const phase=el('p','Loading remembered selection…');phase.className='or-game-phase';phase.setAttribute('role','status');let stop=false,busy=false,loaded=false,configured=false,cacheOK=true,queue=[],directory=null;const live=new Map();
