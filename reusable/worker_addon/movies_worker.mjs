@@ -89,6 +89,28 @@ async function refreshPartMetadata(token,f,m,part,row){
  for(const delay of [0,300,1000]){if(delay)await new Promise(r=>setTimeout(r,delay));f=await getFile(token,row.file);if(f&&!fileProblems(f,m,part,row).length)return f;}
  return f;
 }
+// MOVIE_PARENT_RECONCILIATION_V2
+// Move only an unpublished app-created file whose identity and bytes match.
+async function reconcilePartParent(token,f,m,part,row){
+ const problems=fileProblems(f,m,part,row);
+ if(problems.length!==1||problems[0]!=='parent'||m.state!=='pending'||!['pending','quota'].includes(row.state))return f;
+ // Re-read instead of trusting the response from the upload session.
+ f=await getFile(token,row.file);
+ const fresh=fileProblems(f,m,part,row);
+ if(fresh.length!==1||fresh[0]!=='parent')return f;
+ // The intended folder must be writable by the actual part owner account.
+ await folder(token);
+ const q=new URLSearchParams({addParents:DRIVE_FOLDER,fields:FILE_FIELDS});
+ const old=Array.isArray(f.parents)?f.parents:[];
+ if(old.length>1||old.some(p=>typeof p!=='string'||!/^[-\w]+$/.test(p)))fail('Unexpected Drive parent metadata; no folder change attempted',409);
+ if(old.length)q.set('removeParents',old.join(','));
+ const response=await googleFetch(GOOGLE+'/drive/v3/files/'+encodeURIComponent(row.file)+'?'+q.toString(),{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:'{}'});
+ if(!response.ok)await googleError(response,'Repair movie part parent folder');
+ // Independently verify the stored file, never accept the PATCH response alone.
+ f=await refreshPartMetadata(token,null,m,part,row);
+ verifyFile(f,m,part,row);
+ return f;
+}
 async function newId(token){const j=await googleJSON('/drive/v3/files/generateIds?count=1&space=drive&type=files',token);const id=j.ids?.[0];if(typeof id!=='string'||!/^[-\w]{8,200}$/.test(id))fail('Google did not return a valid reserved file ID',503);return id;}
 async function sendPart(req,token,m,part,row){const n=wrapperSize(part.size);const meta={id:row.file,name:part.name,parents:[DRIVE_FOLDER],mimeType:'application/octet-stream',appProperties:{orMovie:m.id,orPart:String(part.i)}};const init=await googleFetch(GOOGLE+'/upload/drive/v3/files?uploadType=resumable&fields='+encodeURIComponent(FILE_FIELDS),{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json','X-Upload-Content-Type':'application/octet-stream','X-Upload-Content-Length':String(n)},body:JSON.stringify(meta)});if(!init.ok)await googleError(init,'Create Drive upload session');let loc;try{loc=new URL(init.headers.get('Location'));}catch{fail('Google did not return an upload session',503);}if(loc.protocol!=='https:'||loc.hostname!=='www.googleapis.com'||!loc.pathname.startsWith('/upload/drive/'))fail('Unexpected Google upload session URL',503);if(!req.body)fail('Part body missing');let body=req.body,copy=null;if(typeof FixedLengthStream!=='undefined'){const stream=new FixedLengthStream(n);copy=body.pipeTo(stream.writable);copy.catch(()=>{});body=stream.readable;}const r=await googleFetch(loc.href,{method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Type':'application/octet-stream','Content-Length':String(n),'Content-Range':`bytes 0-${n-1}/${n}`},body,duplex:'half'});if(!r.ok){if(copy)copy.catch(()=>{});await googleError(r,'Upload Drive movie part');}if(copy)await copy;return r.json();}
 async function drivePart(req,env,db,m,i){const part=partInfo(m,i);let row=await one(db,'SELECT * FROM or_movie_drive_parts WHERE id=? AND i=?',m.id,i);if(req.method==='GET'){if(m.state!=='ready'||row?.state!=='ready')fail('Movie part not published',404);const current=await activeAccount(db);let r;const read=async email=>googleFetch(GOOGLE+'/drive/v3/files/'+encodeURIComponent(row.file)+'?alt=media',{headers:{Authorization:'Bearer '+await access(env,db,email)}});if(current&&current.email!==row.email){try{r=await read(current.email);}catch(e){if(e.code!=='DRIVE_RECONNECT')throw e;}if(r&&!r.ok&&![401,403,404].includes(r.status))await googleError(r,'Download movie part');if(r?.status===403){const b=await r.clone().json().catch(()=>({}));const reason=b.error?.errors?.[0]?.reason;if(!['insufficientFilePermissions','forbidden','notFound'].includes(reason))await googleError(r,'Download movie part');}}if(!r?.ok)r=await read(row.email);if(!r.ok)await googleError(r,'Download movie part');return new Response(r.body,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});}
@@ -97,6 +119,7 @@ async function drivePart(req,env,db,m,i){const part=partInfo(m,i);let row=await 
  const lease=Date.now()+300000;const lock=await run(db,"UPDATE or_movie_drive_parts SET lease=? WHERE id=? AND i=? AND lease<? AND state<>'ready'",lease,m.id,i,Date.now());if(changes(lock)!==1)fail('Part upload already in progress; retry later',409);
  try{let ownerToken=row.email===a.email?token:await access(env,db,row.email);let f=await getFile(ownerToken,row.file);
  if(f&&fileProblems(f,m,part,row).length)f=await refreshPartMetadata(ownerToken,f,m,part,row);
+ f=await reconcilePartParent(ownerToken,f,m,part,row);
  const damaged=replaceablePart(f,m,part,row,a.email);
  if(damaged||(!f&&row.email!==a.email)){
   if(row.email!==a.email&&row.state!=='quota')needsAccount('DRIVE_RECONNECT','An unfinished part belongs to '+row.email+'; reconnect that account to reconcile it safely.');
@@ -107,7 +130,7 @@ async function drivePart(req,env,db,m,i){const part=partInfo(m,i);let row=await 
   row={...row,file:id,email:a.email,state:'pending'};ownerToken=token;f=null;
  }
  if(!f){try{f=await sendPart(req,ownerToken,m,part,row);}catch(e){if(e.code==='DRIVE_STORAGE_FULL'){await setFull(db,row.email);await run(db,"UPDATE or_movie_drive_parts SET state='quota' WHERE id=? AND i=? AND lease=?",m.id,i,lease);}throw e;}}
- f=await refreshPartMetadata(ownerToken,f,m,part,row);verifyFile(f,m,part,row);await run(db,"UPDATE or_movie_drive_parts SET state='ready',lease=0 WHERE id=? AND i=? AND lease=?",m.id,i,lease);return json(partJSON(row));}finally{await run(db,'UPDATE or_movie_drive_parts SET lease=0 WHERE id=? AND i=? AND lease=?',m.id,i,lease);}}
+ f=await refreshPartMetadata(ownerToken,f,m,part,row);f=await reconcilePartParent(ownerToken,f,m,part,row);verifyFile(f,m,part,row);await run(db,"UPDATE or_movie_drive_parts SET state='ready',lease=0 WHERE id=? AND i=? AND lease=?",m.id,i,lease);return json(partJSON(row));}finally{await run(db,'UPDATE or_movie_drive_parts SET lease=0 WHERE id=? AND i=? AND lease=?',m.id,i,lease);}}
 
 export async function moviesRoute(req,env,deps){const u=new URL(req.url),p=u.pathname;if(!p.startsWith('/api/movies/'))return null;try{if(!env.JOURNEY_DB)fail('Existing Journey D1 database binding required',503);if(!['GET','HEAD'].includes(req.method)&&req.headers.get('Origin')!==u.origin)fail('Same-origin request required',403);const db=env.JOURNEY_DB;await schema(db);
  const sub=p.match(/^\/api\/movies\/subtitles\/([a-f0-9]{64})(?:\/([a-f0-9]{64}))?$/);
